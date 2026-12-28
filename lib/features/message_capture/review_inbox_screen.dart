@@ -107,6 +107,9 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
             ),
             if (mismatches.isNotEmpty)
               FilledButton(
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(0, 44),
+                ),
                 onPressed: () async {
                   Navigator.of(dialogCtx).pop();
                   final updated = await showBalanceCrossCheckBatchDialog(
@@ -281,6 +284,10 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
               const SizedBox(width: 8),
               FilledButton.tonal(
                 onPressed: _autoCategorizing ? null : _autoCategorize,
+                style: FilledButton.styleFrom(
+                  minimumSize: const Size(0, 44),
+                  padding: const EdgeInsets.symmetric(horizontal: 16),
+                ),
                 child: _autoCategorizing
                     ? const SizedBox(
                         width: 16,
@@ -1295,6 +1302,10 @@ class _ApproveSheetState extends ConsumerState<_ApproveSheet> {
         const SizedBox(width: 8),
         FilledButton.tonal(
           onPressed: _creatingCategory ? null : _createOrSelectTypedCategory,
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(0, 48),
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+          ),
           child: _creatingCategory
               ? const SizedBox(
                   width: 16,

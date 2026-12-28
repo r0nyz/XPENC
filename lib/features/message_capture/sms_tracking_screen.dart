@@ -388,6 +388,9 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
                 child: const Tr('Open Review Inbox'),
               ),
             FilledButton(
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(0, 44),
+              ),
               onPressed: () => Navigator.pop(ctx, 'done'),
               child: const Tr('Done'),
             ),

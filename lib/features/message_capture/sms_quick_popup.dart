@@ -120,6 +120,9 @@ Future<bool> showBalanceCrossCheckDialog(
           child: const Tr('Keep mine'),
         ),
         FilledButton(
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(0, 44),
+          ),
           onPressed: () => Navigator.pop(ctx, true),
           child: Text(
             tr('Update to {0}', [MoneyFormat.symbol(mismatch.bankBalance)]),
@@ -1002,6 +1005,10 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
         const SizedBox(width: 8),
         FilledButton.tonal(
           onPressed: _creatingCategory ? null : _createOrSelectTypedCategory,
+          style: FilledButton.styleFrom(
+            minimumSize: const Size(0, 48),
+            padding: const EdgeInsets.symmetric(horizontal: 16),
+          ),
           child: _creatingCategory
               ? const SizedBox(
                   width: 16,
