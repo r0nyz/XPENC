@@ -12,6 +12,7 @@ import '../../data/database.dart';
 import '../../data/modes_db.dart';
 import '../../data/providers.dart';
 import '../../data/tables.dart';
+import 'auto_sms_service.dart';
 import 'parser/bank_message.dart';
 import 'parser/category_guesser.dart';
 
@@ -37,6 +38,154 @@ Future<bool?> showSmsQuickPopup(
       initialProfile: initialProfile,
       createdAccount: createdAccount,
     ),
+  );
+}
+
+/// Prompts the user when a bank SMS includes `availableBalance` that differs
+/// from XPENC's current balance for that account. Never modifies the ledger
+/// unless the user taps **Update balance** (posts an auditable Correction row).
+Future<bool> showBalanceCrossCheckDialog(
+  BuildContext context, {
+  required AppDatabase db,
+  required SmsBalanceMismatch mismatch,
+}) async {
+  final theme = Theme.of(context);
+  final cs = theme.colorScheme;
+  final diff = mismatch.difference;
+  final diffColor = diff.isPositive ? AppColors.income : AppColors.expense;
+
+  final shouldUpdate = await showAppDialog<bool>(
+    context: context,
+    builder: (ctx) => AlertDialog(
+      title: const Tr('Balance mismatch'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Text(
+            tr('The bank SMS for {0} reports a different balance than XPENC.', [
+              mismatch.accountName,
+            ]),
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 14),
+          AppCard(
+            margin: EdgeInsets.zero,
+            child: Padding(
+              padding: const EdgeInsets.all(14),
+              child: Column(
+                children: [
+                  _balanceLine(
+                    theme,
+                    tr('Bank SMS balance'),
+                    mismatch.bankBalance,
+                    cs.onSurface,
+                  ),
+                  const Divider(height: 16),
+                  _balanceLine(
+                    theme,
+                    tr('XPENC balance'),
+                    mismatch.ledgerBalance,
+                    cs.onSurfaceVariant,
+                  ),
+                  const Divider(height: 16),
+                  _balanceLine(
+                    theme,
+                    tr('Difference'),
+                    diff,
+                    diffColor,
+                    signed: true,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(height: 10),
+          Text(
+            tr(
+              'Updating posts a Correction entry so your earlier history stays '
+              'untouched.',
+            ),
+            style: theme.textTheme.bodySmall?.copyWith(
+              color: cs.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(ctx, false),
+          child: const Tr('Keep mine'),
+        ),
+        FilledButton(
+          onPressed: () => Navigator.pop(ctx, true),
+          child: Text(
+            tr('Update to {0}', [MoneyFormat.symbol(mismatch.bankBalance)]),
+          ),
+        ),
+      ],
+    ),
+  );
+
+  if (shouldUpdate ?? false) {
+    await db.correctAccountBalance(
+      accountId: mismatch.accountId,
+      actualBalance: mismatch.bankBalance,
+      date: mismatch.smsDate,
+      note: tr('Cross-checked from bank SMS'),
+    );
+    return true;
+  }
+  return false;
+}
+
+/// Steps through multiple [mismatches] one account at a time and returns how
+/// many accounts were updated.
+Future<int> showBalanceCrossCheckBatchDialog(
+  BuildContext context, {
+  required AppDatabase db,
+  required List<SmsBalanceMismatch> mismatches,
+}) async {
+  var updated = 0;
+  for (final mismatch in mismatches) {
+    if (!context.mounted) break;
+    final didUpdate = await showBalanceCrossCheckDialog(
+      context,
+      db: db,
+      mismatch: mismatch,
+    );
+    if (didUpdate) updated++;
+  }
+  return updated;
+}
+
+Widget _balanceLine(
+  ThemeData theme,
+  String label,
+  Money amount,
+  Color valueColor, {
+  bool signed = false,
+}) {
+  return Row(
+    mainAxisAlignment: MainAxisAlignment.spaceBetween,
+    children: [
+      Text(
+        label,
+        style: theme.textTheme.bodyMedium?.copyWith(
+          color: theme.colorScheme.onSurfaceVariant,
+        ),
+      ),
+      MoneyText(
+        amount,
+        color: valueColor,
+        signed: signed,
+        style: theme.textTheme.bodyMedium?.copyWith(
+          fontWeight: FontWeight.w700,
+        ),
+      ),
+    ],
   );
 }
 
@@ -311,6 +460,23 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
         ..remove(otherTagId)
         ..add(selectedTagId);
       await db.setTransactionTags(txId, currentTags);
+
+      final smsBalance = _p.parsedBalance;
+      if (smsBalance != null) {
+        final mismatch = await AutoSmsService.checkAccountBalance(
+          db,
+          accountId: accountId,
+          bankBalance: smsBalance,
+          smsDate: _p.receivedAt,
+        );
+        if (mismatch != null && mounted) {
+          await showBalanceCrossCheckDialog(
+            context,
+            db: db,
+            mismatch: mismatch,
+          );
+        }
+      }
 
       if (!mounted) return;
       navigator.pop(true);

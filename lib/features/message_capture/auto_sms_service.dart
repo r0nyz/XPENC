@@ -9,6 +9,27 @@ import 'parser/category_guesser.dart';
 import 'parser/message_parser.dart';
 import 'sms_inbox.dart';
 
+/// A detected difference between an account's current XPENC balance and the
+/// latest `availableBalance` reported by a bank SMS (e.g. salary or transfer).
+class SmsBalanceMismatch {
+  const SmsBalanceMismatch({
+    required this.accountId,
+    required this.accountName,
+    required this.ledgerBalance,
+    required this.bankBalance,
+    this.smsDate,
+  });
+
+  final int accountId;
+  final String accountName;
+  final Money ledgerBalance;
+  final Money bankBalance;
+  final DateTime? smsDate;
+
+  /// Positive when the bank reports more than XPENC; negative when less.
+  Money get difference => bankBalance - ledgerBalance;
+}
+
 /// Summary of an automated past-SMS onboarding/sync run.
 class AutoSmsResult {
   const AutoSmsResult({
@@ -18,7 +39,7 @@ class AutoSmsResult {
     this.ingested = 0,
     this.autoPosted = 0,
     this.needsReview = 0,
-    this.balancesSynced = 0,
+    this.balanceMismatches = const [],
     this.reason,
   });
 
@@ -28,7 +49,7 @@ class AutoSmsResult {
   final int ingested;
   final int autoPosted;
   final int needsReview;
-  final int balancesSynced;
+  final List<SmsBalanceMismatch> balanceMismatches;
   final String? reason;
 
   bool get didRun => reason == null;
@@ -56,10 +77,13 @@ class IncomingSmsOutcome {
 /// - discovers and enables bank senders seen in the last 90 days
 /// - scans past 90 days of SMS in batches (no 500-msg cutoff)
 /// - auto-creates missing bank/credit-card accounts using bank + last 4 digits
-/// - computes opening balances from the latest SMS `availableBalance`
+///   (starting at ₹0 so you set your real balance once — never overwritten
+///   silently)
 /// - auto-categorizes & posts confident transactions with Undo and
 ///   `Personal`/`Work` profile tags
-/// - handles live incoming SMS so the quick popup opens with pre-fills
+/// - cross-checks any SMS carrying `availableBalance` (e.g. salary / self
+///   transfer) against the account's XPENC balance and surfaces mismatches
+///   so you choose whether to post a Correction
 class AutoSmsService {
   const AutoSmsService({
     required this.db,
@@ -76,6 +100,9 @@ class AutoSmsService {
   static const _batchSize = 500;
   static const _maxBatches = 10;
 
+  /// Ignore sub-rupee rounding differences when cross-checking balances.
+  static const defaultBalanceTolerance = Money(100);
+
   static const _accountPalette = <int>[
     0xFF2563EB, // blue
     0xFF0D9488, // teal
@@ -87,8 +114,102 @@ class AutoSmsService {
     0xFFB45309, // amber
   ];
 
+  /// Compares [bankBalance] from an SMS against [accountId]'s current XPENC
+  /// ledger balance (resolving linked debit cards to their parent bank).
+  /// Returns `null` for credit cards, missing accounts, or matching balances.
+  static Future<SmsBalanceMismatch?> checkAccountBalance(
+    AppDatabase db, {
+    required int accountId,
+    required Money bankBalance,
+    DateTime? smsDate,
+    Money tolerance = defaultBalanceTolerance,
+  }) async {
+    final all = await db.watchAccounts().first;
+    final byId = {for (final a in all) a.id: a};
+    final raw = byId[accountId];
+    if (raw == null) return null;
+    final account = raw.linkedAccountId == null
+        ? raw
+        : (byId[raw.linkedAccountId!] ?? raw);
+    // Credit card SMS typically show available credit limit, not bank balance.
+    if (account.type == AccountType.card || account.linkedAccountId != null) {
+      return null;
+    }
+    final diff = (bankBalance - account.currentBalance).abs;
+    if (diff <= tolerance) return null;
+    return SmsBalanceMismatch(
+      accountId: account.id,
+      accountName: account.name,
+      ledgerBalance: account.currentBalance,
+      bankBalance: bankBalance,
+      smsDate: smsDate,
+    );
+  }
+
+  /// Scans recent bank SMS (last [window]) and returns any bank accounts whose
+  /// XPENC balance differs from the newest `availableBalance` reported by SMS.
+  /// Read-only — never changes balances without user confirmation.
+  Future<List<SmsBalanceMismatch>> crossCheckBalancesFromSms({
+    Duration window = defaultWindow,
+  }) async {
+    if (!await inbox.declared()) return const [];
+    if (await inbox.permission() != PermissionState.granted) return const [];
+
+    final rules = await db.watchSenderRules().first;
+    final tracked = [
+      for (final r in rules)
+        if (r.enabled) r.senderPattern,
+    ];
+    if (tracked.isEmpty) return const [];
+
+    final accounts = await db.watchAccounts().first;
+    final byId = {for (final a in accounts) a.id: a};
+    final since = DateTime.now().subtract(window);
+    final messages = await inbox.messages(
+      since: since,
+      senders: tracked,
+      limit: _batchSize,
+      newestFirst: true,
+    );
+
+    final latestByAccount = <int, ({DateTime at, Money balance})>{};
+    for (final msg in messages) {
+      if (!tracksSender(msg.sender, tracked)) continue;
+      final parsed = parser.parse(msg);
+      if (parsed is! ParsedMessage) continue;
+      final bal = parsed.availableBalance;
+      final hint = parsed.accountHint;
+      if (bal == null || hint == null) continue;
+
+      final matched = await db.accountByLast4(hint);
+      if (matched == null) continue;
+      final target = matched.linkedAccountId == null
+          ? matched
+          : (byId[matched.linkedAccountId!] ?? matched);
+      if (target.type == AccountType.card) continue;
+
+      final prev = latestByAccount[target.id];
+      if (prev == null || msg.receivedAt.isAfter(prev.at)) {
+        latestByAccount[target.id] = (at: msg.receivedAt, balance: bal);
+      }
+    }
+
+    final mismatches = <SmsBalanceMismatch>[];
+    for (final entry in latestByAccount.entries) {
+      final mismatch = await checkAccountBalance(
+        db,
+        accountId: entry.key,
+        bankBalance: entry.value.balance,
+        smsDate: entry.value.at,
+      );
+      if (mismatch != null) mismatches.add(mismatch);
+    }
+    return mismatches;
+  }
+
   /// Full one-tap setup: discover senders -> scan past [window] -> create
-  /// accounts -> auto-post confident entries -> sync opening balances.
+  /// accounts -> auto-post confident entries -> return any SMS balance
+  /// mismatches for the user to confirm (never overwrites balances silently).
   Future<AutoSmsResult> runAutoSetup({
     Duration window = defaultWindow,
     bool autoPostConfident = true,
@@ -137,9 +258,8 @@ class AutoSmsService {
     var accountsCreated = 0;
     DateTime? latestProcessed;
 
-    // Remember newly created account IDs and the latest SMS balance seen per
-    // account so openingBalance can be derived right after auto-posting.
-    final createdAccountIds = <int>{};
+    // Track the newest `availableBalance` reported by bank SMS per account so
+    // we can offer a clean cross-check summary after posting (never silent).
     final latestBalanceByAccount = <int, ({DateTime at, Money balance})>{};
 
     for (var batch = 0; batch < _maxBatches; batch++) {
@@ -171,7 +291,6 @@ class AutoSmsService {
               last4: parsed.accountHint!,
               body: msg.body,
             );
-            createdAccountIds.add(matchedAccountId);
             accountsCreated++;
           }
 
@@ -217,8 +336,6 @@ class AutoSmsService {
 
       latestProcessed = messages.last.receivedAt;
       if (messages.length < _batchSize) break;
-      // Move strictly past the batch tail (minus 0s; ingest is idempotent via
-      // dedupeKey so overlapping boundary messages are harmless).
       if (!latestProcessed.isAfter(cursorSince)) break;
       cursorSince = latestProcessed;
     }
@@ -227,39 +344,16 @@ class AutoSmsService {
       await db.setLastMessageScanAt(latestProcessed);
     }
 
-    // 3) Sync opening balances for newly created non-card accounts so their
-    //    current balance immediately matches the latest SMS balance.
-    var balancesSynced = 0;
-    if (createdAccountIds.isNotEmpty) {
-      final accounts = await db.watchAccounts().first;
-      final txns = await db.watchTransactions().first;
-      for (final id in createdAccountIds) {
-        final latest = latestBalanceByAccount[id];
-        if (latest == null) continue;
-        final acc = accounts.where((a) => a.id == id).firstOrNull;
-        if (acc == null || acc.type == AccountType.card) continue;
-
-        var netDelta = const Money.zero();
-        for (final t in txns) {
-          if (t.accountId != id && t.toAccountId != id) continue;
-          switch (t.type) {
-            case TxType.income:
-            case TxType.personIn:
-            case TxType.correctionIn:
-              if (t.accountId == id) netDelta += t.amount;
-            case TxType.expense:
-            case TxType.personOut:
-            case TxType.correctionOut:
-              if (t.accountId == id) netDelta -= t.amount;
-            case TxType.transfer:
-              if (t.accountId == id) netDelta -= t.amount;
-              if (t.toAccountId == id) netDelta += t.toAmount ?? t.amount;
-          }
-        }
-        final opening = latest.balance - netDelta;
-        await db.setAccountOpeningBalance(id, opening);
-        balancesSynced++;
-      }
+    // 3) Cross-check balances without overwriting them automatically.
+    final mismatches = <SmsBalanceMismatch>[];
+    for (final entry in latestBalanceByAccount.entries) {
+      final mismatch = await checkAccountBalance(
+        db,
+        accountId: entry.key,
+        bankBalance: entry.value.balance,
+        smsDate: entry.value.at,
+      );
+      if (mismatch != null) mismatches.add(mismatch);
     }
 
     return AutoSmsResult(
@@ -269,7 +363,7 @@ class AutoSmsService {
       ingested: ingested,
       autoPosted: autoPosted,
       needsReview: needsReview,
-      balancesSynced: balancesSynced,
+      balanceMismatches: mismatches,
     );
   }
 
@@ -319,6 +413,8 @@ class AutoSmsService {
 
   /// Processes a single live incoming SMS (from `SmsIncomingReceiver`) and
   /// returns the ingested card + pre-selected category/profile for the popup.
+  /// Never touches account balances before the user actually saves — the
+  /// cross-check runs right after saving instead.
   Future<IncomingSmsOutcome?> ingestIncomingSms(RawMessage msg) async {
     final parsed = parser.parse(msg);
     if (parsed is! ParsedMessage) return null;
@@ -339,22 +435,6 @@ class AutoSmsService {
           body: msg.body,
         );
         createdAccount = true;
-        // Initialize opening balance from the SMS balance, adjusted for this
-        // transaction once the user saves it (or immediately if known).
-        if (parsed.availableBalance != null) {
-          final acc = (await db.watchAccounts().first)
-              .where((a) => a.id == matchedAccountId)
-              .firstOrNull;
-          if (acc != null && acc.type != AccountType.card) {
-            final adjustment = parsed.direction == TxDirection.credit
-                ? -parsed.amount
-                : parsed.amount;
-            await db.setAccountOpeningBalance(
-              matchedAccountId,
-              parsed.availableBalance! + adjustment,
-            );
-          }
-        }
       }
     }
 
@@ -367,8 +447,6 @@ class AutoSmsService {
     final pending = await db.pendingById(pendingId);
     if (pending == null) return null;
 
-    // Determine best category suggestion: learned merchant rule first, then
-    // offline keyword guesser.
     final kind = parsed.direction == TxDirection.credit
         ? CategoryKind.income
         : CategoryKind.expense;

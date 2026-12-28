@@ -128,7 +128,7 @@ void main() {
     setUp(() => db = AppDatabase(NativeDatabase.memory()));
     tearDown(() => db.close());
 
-    test('auto-discovers senders, creates accounts, syncs balance, tags profiles', () async {
+    test('auto-discovers senders, creates accounts without overwriting balance, reports mismatches', () async {
       final sms1 = RawMessage(
         sender: 'VM-CANBNK-S',
         receivedAt: now.subtract(const Duration(days: 5)),
@@ -163,12 +163,19 @@ void main() {
       expect(result.accountsCreated, 1);
       expect(result.autoPosted, 1, reason: 'SWIGGY matches Food; AWS waits');
       expect(result.needsReview, 1);
-      expect(result.balancesSynced, 1);
 
       final acc = await db.accountByLast4('7788');
       expect(acc, isNotNull);
-      // Opening = 8600 - (-400) = 9000, so after -400 posted balance is 8600.
-      expect(acc!.currentBalance, Money.fromRupees(8600));
+      // Opening starts at 0 so only posted -400 affects balance; no silent overwrite.
+      expect(acc!.currentBalance, Money.fromRupees(-400));
+
+      // Mismatch reports bank SMS (8600) vs XPENC (-400).
+      expect(result.balanceMismatches, hasLength(1));
+      final mismatch = result.balanceMismatches.single;
+      expect(mismatch.accountId, acc.id);
+      expect(mismatch.bankBalance, Money.fromRupees(8600));
+      expect(mismatch.ledgerBalance, Money.fromRupees(-400));
+      expect(mismatch.difference, Money.fromRupees(9000));
 
       final profiles = await db.ensureProfileTags();
       final tx = (await db.watchTransactions().first).single;
@@ -181,7 +188,58 @@ void main() {
       expect(rerun.ingested, 0);
     });
 
-    test('ingestIncomingSms returns pre-filled category and Work profile', () async {
+    test('checkAccountBalance ignores matches within tolerance and credit cards', () async {
+      final bankId = await db.addAccount(
+        name: 'HDFC ••4821',
+        type: AccountType.bank,
+        bankName: 'HDFC Bank',
+        last4: '4821',
+        colorValue: 0xFF2563EB,
+        iconKey: 'bank',
+        openingBalance: Money.fromRupees(10000),
+      );
+      final cardId = await db.addAccount(
+        name: 'HDFC Card ••9999',
+        type: AccountType.card,
+        cardKind: CardKind.credit,
+        bankName: 'HDFC Bank',
+        last4: '9999',
+        colorValue: 0xFF7C3AED,
+        iconKey: 'card',
+        openingBalance: const Money.zero(),
+      );
+
+      // Within ₹1 tolerance -> null.
+      expect(
+        await AutoSmsService.checkAccountBalance(
+          db,
+          accountId: bankId,
+          bankBalance: const Money(1000050),
+        ),
+        isNull,
+      );
+
+      // Real mismatch -> returned.
+      final mismatch = await AutoSmsService.checkAccountBalance(
+        db,
+        accountId: bankId,
+        bankBalance: Money.fromRupees(10500),
+      );
+      expect(mismatch, isNotNull);
+      expect(mismatch!.difference, Money.fromRupees(500));
+
+      // Credit cards are skipped.
+      expect(
+        await AutoSmsService.checkAccountBalance(
+          db,
+          accountId: cardId,
+          bankBalance: Money.fromRupees(50000),
+        ),
+        isNull,
+      );
+    });
+
+    test('ingestIncomingSms keeps new account at zero until user saves or corrects', () async {
       final service = AutoSmsService(
         db: db,
         inbox: _FakeInbox(const []),
@@ -197,6 +255,9 @@ void main() {
       expect(outcome!.createdAccount, isTrue);
       expect(outcome.suggestedProfile, CategoryGuesser.workProfile);
       expect(outcome.suggestedCategoryId, isNotNull);
+
+      final acc = await db.accountByLast4('4821');
+      expect(acc!.currentBalance, const Money.zero());
     });
   });
 }

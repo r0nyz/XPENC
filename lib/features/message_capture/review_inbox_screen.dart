@@ -20,7 +20,9 @@ import '../../core/widgets/nav_bar_inset.dart';
 import '../add_transaction/date_time_combine.dart';
 import '../add_transaction/when_sheet.dart';
 import '../connector/ai_suggestion_card.dart';
+import 'auto_sms_service.dart';
 import 'parser/message_date.dart';
+import 'sms_quick_popup.dart';
 
 /// Warning tint for the "possible duplicate" banner. Amber is neither money-in
 /// nor money-out — it's a caution, so it deliberately sits outside the semantic
@@ -725,6 +727,23 @@ class _ApproveSheetState extends ConsumerState<_ApproveSheet> {
         modeId: modeId,
       );
       await db.applyStartingTags(txId, modeId);
+
+      final smsBalance = _p.parsedBalance;
+      if (smsBalance != null) {
+        final mismatch = await AutoSmsService.checkAccountBalance(
+          db,
+          accountId: accountId,
+          bankBalance: smsBalance,
+          smsDate: _when,
+        );
+        if (mismatch != null && mounted) {
+          await showBalanceCrossCheckDialog(
+            context,
+            db: db,
+            mismatch: mismatch,
+          );
+        }
+      }
     } on ArgumentError catch (e) {
       messenger.showSnackBar(
         SnackBar(
