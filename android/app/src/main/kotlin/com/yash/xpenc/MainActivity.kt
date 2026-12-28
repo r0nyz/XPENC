@@ -70,12 +70,27 @@ class MainActivity : FlutterFragmentActivity() {
         super.onCreate(savedInstanceState)
         requestHighRefreshRate()
         // Not when Android recreates the activity: that intent was handled.
-        if (savedInstanceState == null) ConnectorChannel.takeAiLaunch(intent)
+        if (savedInstanceState == null) {
+            ConnectorChannel.takeAiLaunch(intent)
+            forwardSmsIntent(intent)
+        }
     }
 
     override fun onNewIntent(intent: android.content.Intent) {
         super.onNewIntent(intent)
         ConnectorChannel.takeAiLaunch(intent)
+        forwardSmsIntent(intent)
+    }
+
+    private fun forwardSmsIntent(intent: android.content.Intent?) {
+        if (intent == null) return
+        try {
+            Class.forName("com.yash.xpenc.SmsIncomingBridge")
+                .getMethod("takeIntent", android.content.Intent::class.java)
+                .invoke(null, intent)
+        } catch (_: Throwable) {
+            // Absent in non-SMS builds.
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -117,6 +132,16 @@ class MainActivity : FlutterFragmentActivity() {
             .attach(flutterEngine.dartExecutor.binaryMessenger)
         SmsChannel(applicationContext)
             .attach(flutterEngine.dartExecutor.binaryMessenger)
+        try {
+            Class.forName("com.yash.xpenc.SmsIncomingBridge")
+                .getMethod(
+                    "attach",
+                    io.flutter.plugin.common.BinaryMessenger::class.java,
+                )
+                .invoke(null, flutterEngine.dartExecutor.binaryMessenger)
+        } catch (_: Throwable) {
+            // Absent in non-SMS builds.
+        }
         BackupFilesChannel(applicationContext)
             .attach(flutterEngine.dartExecutor.binaryMessenger)
         MethodChannel(

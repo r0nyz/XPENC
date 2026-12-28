@@ -22,7 +22,11 @@ void main() {
   // a separate opt-in APK (xpenc-beta-sms-arm64-v8a.apk) next to normal
   // ones that don't — see the test below and the workflow's aapt2 gate.
   // So does "XPENC Beta", the same beta as a separate app.
-  const shipsSms = <String>{'beta-release.yml', 'beta-sep-release.yml'};
+  const shipsSms = <String>{
+    'beta-release.yml',
+    'beta-sep-release.yml',
+    'sms-apk.yml',
+  };
 
   String read(String path) => File(path).readAsStringSync();
 
@@ -36,27 +40,33 @@ void main() {
     );
   });
 
-  test('no build ever requests RECEIVE_SMS', () {
+  test('only the opt-in SMS overlay requests RECEIVE_SMS', () {
     for (final dir in Directory('android/app/src').listSync()) {
       final manifest = File('${dir.path}/AndroidManifest.xml');
       if (!manifest.existsSync()) continue;
+      if (dir.path.endsWith('/sms')) continue;
       expect(
         manifest.readAsStringSync().contains('android.permission.RECEIVE_SMS'),
         isFalse,
-        reason: '${manifest.path}: messages are read when XPENC opens; '
-            'nothing listens in the background, and RECEIVE_SMS is even more '
-            'restricted than READ_SMS.',
+        reason: '${manifest.path}: RECEIVE_SMS is restricted to the opt-in '
+            'src/sms overlay only.',
       );
     }
   });
 
-  test('the SMS overlay holds READ_SMS and nothing else', () {
+  test('the SMS overlay holds only READ_SMS and RECEIVE_SMS', () {
     final overlay = read('android/app/src/sms/AndroidManifest.xml');
     final permissions = RegExp(r'<uses-permission[^>]*android:name="([^"]+)"')
         .allMatches(overlay)
         .map((m) => m[1])
         .toList();
-    expect(permissions, ['android.permission.READ_SMS']);
+    expect(
+      permissions,
+      unorderedEquals([
+        'android.permission.READ_SMS',
+        'android.permission.RECEIVE_SMS',
+      ]),
+    );
   });
 
   test('release builds get it only with XPENC_SMS=on', () {

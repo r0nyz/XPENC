@@ -163,3 +163,50 @@ class SmsMessageSource implements MessageSource {
     List<String> senders = const [],
   }) => inbox.messages(since: since, senders: senders);
 }
+
+/// Real-time incoming SMS bridge (`SmsIncomingReceiver.kt`, compiled only in
+/// `XPENC_SMS=on` builds). Quietly emits nothing / returns null elsewhere.
+class LiveSmsBridge {
+  const LiveSmsBridge._();
+
+  static const _events = EventChannel('xpenc/sms/incoming');
+  static const _launch = MethodChannel('xpenc/sms/launch');
+
+  static Stream<RawMessage> incoming() {
+    if (!PlatformFeatures.smsCapture) return const Stream.empty();
+    return _events
+        .receiveBroadcastStream()
+        .map(_decode)
+        .where((m) => m != null)
+        .cast<RawMessage>()
+        .handleError((Object _) {
+          // Channel absent in non-SMS / debug / desktop / web builds.
+        });
+  }
+
+  static Future<RawMessage?> takeLaunch() async {
+    if (!PlatformFeatures.smsCapture) return null;
+    try {
+      final raw = await _launch.invokeMapMethod<Object?, Object?>('take');
+      return _decode(raw);
+    } on MissingPluginException {
+      return null;
+    } on PlatformException {
+      return null;
+    }
+  }
+
+  static RawMessage? _decode(Object? raw) {
+    if (raw is! Map) return null;
+    final sender = raw['sender'];
+    final body = raw['body'];
+    final date = raw['date'];
+    if (sender is! String || body is! String || date is! num) return null;
+    return RawMessage(
+      sender: sender,
+      body: body,
+      receivedAt: DateTime.fromMillisecondsSinceEpoch(date.toInt()),
+      source: MessageSourceKind.sms,
+    );
+  }
+}

@@ -97,6 +97,7 @@ android {
 
     if (smsCapture) {
         sourceSets.getByName("release").manifest.srcFile("src/sms/AndroidManifest.xml")
+        sourceSets.getByName("release").java.srcDir("src/sms/kotlin")
     }
 
     if (separateBeta) {

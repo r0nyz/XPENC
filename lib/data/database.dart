@@ -2862,6 +2862,31 @@ class AppDatabase extends _$AppDatabase {
     ),
   );
 
+  /// Ensures `Personal` and `Work` profile tags exist (case-insensitive) and
+  /// returns their IDs so SMS automation and the quick popup can tag every
+  /// transaction cleanly without a schema migration.
+  Future<({int personalId, int workId})> ensureProfileTags() =>
+      transaction(() async {
+        final existing = await select(tags).get();
+        int? findId(String target) {
+          final lower = target.toLowerCase();
+          for (final t in existing) {
+            if (t.name.trim().toLowerCase() == lower && t.modeId == null) {
+              return t.id;
+            }
+          }
+          return null;
+        }
+
+        final personalId =
+            findId('Personal') ??
+            await addTag(name: 'Personal', colorValue: 0xFF16A34A);
+        final workId =
+            findId('Work') ??
+            await addTag(name: 'Work', colorValue: 0xFF2563EB);
+        return (personalId: personalId, workId: workId);
+      });
+
   /// [addToNew] left out keeps what the tag had.
   Future<void> updateTag({
     required int id,
@@ -5246,6 +5271,17 @@ class AppDatabase extends _$AppDatabase {
     );
   }
 
+  /// Updates an account's opening balance and recalculates current balances
+  /// atomically (used when auto-setup syncs an account from bank SMS).
+  Future<void> setAccountOpeningBalance(int id, Money openingBalance) {
+    return transaction(() async {
+      await (update(accounts)..where((a) => a.id.equals(id))).write(
+        AccountsCompanion(openingBalance: Value(openingBalance)),
+      );
+      await recalculateBalances();
+    });
+  }
+
   /// Changes an account's currency. Only ever allowed before it has a
   /// transaction — once one exists, its native amount is only meaningful
   /// under the currency it was posted in, so the field locks (see the
@@ -7627,6 +7663,11 @@ class AppDatabase extends _$AppDatabase {
   Future<void> setPendingStatus(int id, PendingStatus status) =>
       (update(pendingTxns)..where((t) => t.id.equals(id))).write(
         PendingTxnsCompanion(status: Value(status)),
+      );
+
+  Future<void> setPendingMatchedAccount(int id, int accountId) =>
+      (update(pendingTxns)..where((t) => t.id.equals(id))).write(
+        PendingTxnsCompanion(matchedAccountId: Value(accountId)),
       );
 
   /// Cards the user should see: awaiting a category, or auto-filled for info.

@@ -1,0 +1,63 @@
+name: Build SMS APK
+
+on:
+  push:
+    branches: [master, main]
+    paths-ignore:
+      - "website/**"
+      - "**.md"
+      - "docs/**"
+  workflow_dispatch:
+
+concurrency:
+  group: sms-apk-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-sms-apk:
+    name: Build XPENC SMS APK (arm64)
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install sqlite3
+        run: sudo apt-get update && sudo apt-get install -y libsqlite3-dev
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.38.9'
+          cache: true
+
+      - name: Pub get
+        run: flutter pub get --enforce-lockfile
+
+      - name: Build SMS-enabled release APK
+        run: |
+          flutter build apk --release \
+            --target-platform android-arm64 \
+            --dart-define=XPENC_SMS=on \
+            --dart-define=XPENC_DIST=github
+
+      - name: Package APK & checksum
+        run: |
+          mkdir -p out
+          cp build/app/outputs/flutter-apk/app-release.apk out/xpenc-sms-arm64-v8a.apk
+          cd out && sha256sum xpenc-sms-arm64-v8a.apk > SHA256SUMS.txt && cat SHA256SUMS.txt
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: xpenc-sms-arm64-v8a
+          path: |
+            out/xpenc-sms-arm64-v8a.apk
+            out/SHA256SUMS.txt
+          retention-days: 30

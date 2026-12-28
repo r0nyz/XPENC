@@ -268,6 +268,82 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
     await _loadMessages();
   }
 
+  bool _autoSettingUp = false;
+
+  Future<void> _runAutoSetup() async {
+    if (_autoSettingUp) return;
+    if (!_granted && !await _askForSms()) return;
+    setState(() => _autoSettingUp = true);
+    try {
+      final result = await ref.read(autoSmsServiceProvider).runAutoSetup();
+      if (!mounted) return;
+      if (!result.didRun) {
+        ScaffoldMessenger.of(context)
+          ..hideCurrentSnackBar()
+          ..showSnackBar(SnackBar(content: Text(tr(result.reason!))));
+        return;
+      }
+      final router = GoRouter.maybeOf(context);
+      await showAppDialog<void>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: const Tr('90-day auto-setup complete'),
+          content: Text(
+            [
+              if (result.sendersEnabled > 0)
+                plural(
+                  result.sendersEnabled,
+                  '1 bank sender enabled',
+                  '{0} bank senders enabled',
+                ),
+              if (result.accountsCreated > 0)
+                plural(
+                  result.accountsCreated,
+                  '1 account created automatically',
+                  '{0} accounts created automatically',
+                ),
+              if (result.balancesSynced > 0)
+                plural(
+                  result.balancesSynced,
+                  '1 account balance synced from SMS',
+                  '{0} account balances synced from SMS',
+                ),
+              plural(
+                result.autoPosted,
+                '1 transaction auto-categorized & added (Undo in Review Inbox)',
+                '{0} transactions auto-categorized & added (Undo in Review Inbox)',
+              ),
+              if (result.needsReview > 0)
+                plural(
+                  result.needsReview,
+                  '1 transaction waiting in Review Inbox',
+                  '{0} transactions waiting in Review Inbox',
+                ),
+              if (result.scanned == 0) tr('No bank SMS found in the last 90 days.'),
+            ].join('\n\n'),
+          ),
+          actions: [
+            if (result.needsReview > 0 && router != null)
+              TextButton(
+                onPressed: () {
+                  Navigator.pop(ctx);
+                  router.push('/inbox');
+                },
+                child: const Tr('Open Review Inbox'),
+              ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx),
+              child: const Tr('Done'),
+            ),
+          ],
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _autoSettingUp = false);
+    }
+    await _loadMessages();
+  }
+
   /// One message the scan didn't queue (from before tracking began, say).
   Future<void> _addOne(_Read read) async {
     final parsed = read.result;
@@ -383,6 +459,8 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
             _NotInThisBuild(muted: muted)
           else ...[
             const SizedBox(height: 12),
+            _autoSetupCard(context, muted),
+            const SizedBox(height: 12),
             _controls(context, settings, muted),
             settingsSectionLabel(context, tr('Your banks')),
             _banks(context, rules, muted),
@@ -396,6 +474,61 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
           const SizedBox(height: 16),
           _Footer(muted: muted),
         ],
+      ),
+    );
+  }
+
+  Widget _autoSetupCard(BuildContext context, TextStyle? muted) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    return AppCard(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                AppIcon(Icons.auto_awesome_rounded, color: cs.primary),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    tr('Auto-setup from last 90 days'),
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              tr(
+                'Automatically find your banks, create accounts with latest '
+                'balances, categorize past transactions, and set up Personal '
+                '& Work profiles. 100% on-device.',
+              ),
+              style: muted,
+            ),
+            const SizedBox(height: 12),
+            FilledButton.icon(
+              onPressed: _autoSettingUp ? null : _runAutoSetup,
+              icon: _autoSettingUp
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const AppIcon(Icons.bolt_rounded),
+              label: Text(
+                _autoSettingUp
+                    ? tr('Setting up from SMS…')
+                    : tr('Run 90-day auto-setup'),
+              ),
+            ),
+          ],
+        ),
       ),
     );
   }
