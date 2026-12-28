@@ -275,6 +275,7 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
   Future<void> _crossCheckBalances() async {
     if (_checkingBalances) return;
     if (!_granted && !await _askForSms()) return;
+    if (!mounted) return;
     final db = ref.read(dbProvider);
     final messenger = ScaffoldMessenger.of(context);
     setState(() => _checkingBalances = true);
@@ -322,6 +323,7 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
   Future<void> _runAutoSetup() async {
     if (_autoSettingUp) return;
     if (!_granted && !await _askForSms()) return;
+    if (!mounted) return;
     final db = ref.read(dbProvider);
     setState(() => _autoSettingUp = true);
     try {
