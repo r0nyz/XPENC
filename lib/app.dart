@@ -33,6 +33,8 @@ import 'features/connector/connector_controller.dart';
 import 'features/connector/connector_inbox_runner.dart';
 import 'features/message_capture/parser/bank_message.dart';
 import 'features/message_capture/share_intake.dart';
+import 'features/message_capture/sms_inbox.dart';
+import 'features/message_capture/sms_quick_popup.dart';
 import 'features/settings/language_pack_intake.dart';
 import 'core/l10n/language_pack.dart';
 import 'core/l10n/pack_store.dart';
@@ -103,6 +105,8 @@ class _XpencAppState extends ConsumerState<XpencApp>
   /// [pinTimeoutMinutesProvider] is measured from on the next resume. Null
   /// whenever the app is in the foreground.
   DateTime? _pausedAt;
+  StreamSubscription<RawMessage>? _liveSmsSub;
+  RawMessage? _pendingSmsPopup;
 
   @override
   void initState() {
@@ -113,6 +117,7 @@ class _XpencAppState extends ConsumerState<XpencApp>
 
   @override
   void dispose() {
+    _liveSmsSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -184,6 +189,8 @@ class _XpencAppState extends ConsumerState<XpencApp>
 
     await _runRecurring();
     await _scanMessages();
+    _startLiveSmsListener();
+    await _checkSmsLaunch();
     await _runAutoBackup();
   }
 
@@ -264,6 +271,7 @@ class _XpencAppState extends ConsumerState<XpencApp>
       _checkConnectorInbox().whenComplete(() {
         if (!mounted) return;
         _checkAiLaunch();
+        _checkSmsLaunch();
         _runRecurring();
         _scanMessages();
         _runAutoBackup();
@@ -439,6 +447,47 @@ class _XpencAppState extends ConsumerState<XpencApp>
     if (needsReview > 0) {
       await ref.read(notificationServiceProvider).notifyDetected(needsReview);
     }
+
+    final queued = _pendingSmsPopup;
+    if (queued != null && !_locked) {
+      _pendingSmsPopup = null;
+      await _handleIncomingSms(queued);
+    }
+  }
+
+  void _startLiveSmsListener() {
+    if (_liveSmsSub != null || !PlatformFeatures.smsCapture) return;
+    _liveSmsSub = LiveSmsBridge.incoming().listen(
+      (msg) => unawaited(_handleIncomingSms(msg)),
+      onError: (Object _) {},
+    );
+  }
+
+  Future<void> _checkSmsLaunch() async {
+    final msg = await LiveSmsBridge.takeLaunch();
+    if (msg == null || !mounted || ref.read(decoyActiveProvider)) return;
+    await _handleIncomingSms(msg);
+  }
+
+  Future<void> _handleIncomingSms(RawMessage msg) async {
+    if (!mounted || ref.read(decoyActiveProvider)) return;
+    if (_locked) {
+      _pendingSmsPopup = msg;
+      return;
+    }
+    final outcome = await ref
+        .read(autoSmsServiceProvider)
+        .ingestIncomingSms(msg);
+    if (outcome == null || !mounted) return;
+    final ctx = appRootContext;
+    if (ctx == null || !ctx.mounted) return;
+    await showSmsQuickPopup(
+      ctx,
+      pending: outcome.pending,
+      initialCategoryId: outcome.suggestedCategoryId,
+      initialProfile: outcome.suggestedProfile,
+      createdAccount: outcome.createdAccount,
+    );
   }
 
   /// The user just shared a message into XPENC from another app — see

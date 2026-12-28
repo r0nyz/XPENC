@@ -548,6 +548,9 @@ class _ApproveSheetState extends ConsumerState<_ApproveSheet> {
   bool _remember = true;
   final _payeeController = TextEditingController();
   final _noteController = TextEditingController();
+  final _newCategoryController = TextEditingController();
+  bool _showNewCategoryField = false;
+  bool _creatingCategory = false;
 
   /// When it happened (GitHub #259): when the message arrived, until changed.
   late DateTime _when = _p.receivedAt;
@@ -620,20 +623,86 @@ class _ApproveSheetState extends ConsumerState<_ApproveSheet> {
   void dispose() {
     _payeeController.dispose();
     _noteController.dispose();
+    _newCategoryController.dispose();
     super.dispose();
+  }
+
+  static const _newCategoryPalette = <int>[
+    0xFF0EA5E9,
+    0xFF8B5CF6,
+    0xFFF97316,
+    0xFF14B8A6,
+    0xFFEC4899,
+    0xFF84CC16,
+    0xFF6366F1,
+    0xFFEAB308,
+  ];
+
+  Future<int?> _createOrSelectTypedCategory({bool quiet = false}) async {
+    final rawName = _newCategoryController.text.trim();
+    if (rawName.isEmpty || _creatingCategory) return null;
+    final name = rawName.length <= 40 ? rawName : rawName.substring(0, 40);
+    final kind = _isOut ? CategoryKind.expense : CategoryKind.income;
+    final db = ref.read(dbProvider);
+
+    setState(() => _creatingCategory = true);
+    try {
+      final existing = await db.watchCategories(kind).first;
+      final lower = name.toLowerCase();
+      for (final c in existing) {
+        if (!c.isArchived && c.name.trim().toLowerCase() == lower) {
+          if (mounted) {
+            setState(() {
+              _categoryId = c.id;
+              _remembered = false;
+              _newCategoryController.clear();
+              _showNewCategoryField = false;
+            });
+          }
+          return c.id;
+        }
+      }
+      final color =
+          _newCategoryPalette[existing.length % _newCategoryPalette.length];
+      final id = await db.addCategory(
+        name: name,
+        kind: kind,
+        colorValue: color,
+        iconKey: _isOut ? 'bills' : 'profit',
+      );
+      if (mounted) {
+        setState(() {
+          _categoryId = id;
+          _remembered = false;
+          _newCategoryController.clear();
+          _showNewCategoryField = false;
+        });
+        if (!quiet) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            SnackBar(content: Text(tr('Added category "{0}"', [name]))),
+          );
+        }
+      }
+      return id;
+    } finally {
+      if (mounted) setState(() => _creatingCategory = false);
+    }
   }
 
   Future<void> _add() async {
     final messenger = ScaffoldMessenger.of(context);
     final navigator = Navigator.of(context);
     final accountId = _accountId;
-    final categoryId = _categoryId;
 
     if (accountId == null) {
       messenger.showSnackBar(
         const SnackBar(content: Text('Choose an account')),
       );
       return;
+    }
+    int? categoryId = _categoryId;
+    if (_newCategoryController.text.trim().isNotEmpty) {
+      categoryId = await _createOrSelectTypedCategory(quiet: true) ?? categoryId;
     }
     if (categoryId == null) {
       messenger.showSnackBar(
@@ -822,6 +891,11 @@ class _ApproveSheetState extends ConsumerState<_ApproveSheet> {
               ],
               const SizedBox(height: 8),
               _categoryGrid(theme, kind),
+              if (_showNewCategoryField ||
+                  _newCategoryController.text.isNotEmpty) ...[
+                const SizedBox(height: 12),
+                _newCategoryInput(theme),
+              ],
               if (_merchant != null) ...[
                 const SizedBox(height: 12),
                 _rememberTile(theme),
@@ -946,8 +1020,59 @@ class _ApproveSheetState extends ConsumerState<_ApproveSheet> {
             crossAxisSpacing: 12,
             childAspectRatio: 0.78,
           ),
-          itemCount: cats.length,
+          itemCount: cats.length + 1,
           itemBuilder: (context, i) {
+            if (i == cats.length) {
+              return InkWell(
+                borderRadius: BorderRadius.circular(16),
+                onTap: () => setState(
+                  () => _showNewCategoryField = !_showNewCategoryField,
+                ),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    Container(
+                      decoration: BoxDecoration(
+                        shape: BoxShape.circle,
+                        border: Border.all(
+                          color: _showNewCategoryField
+                              ? theme.colorScheme.primary
+                              : theme.colorScheme.outlineVariant,
+                          width: 2,
+                        ),
+                      ),
+                      padding: const EdgeInsets.all(2),
+                      child: Container(
+                        width: 48,
+                        height: 48,
+                        decoration: BoxDecoration(
+                          color: theme.colorScheme.surfaceContainerHighest,
+                          shape: BoxShape.circle,
+                        ),
+                        child: AppIcon(
+                          Icons.add_rounded,
+                          color: theme.colorScheme.primary,
+                          size: 24,
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 6),
+                    Flexible(
+                      child: Text(
+                        tr('New'),
+                        textAlign: TextAlign.center,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: theme.colorScheme.primary,
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                    ),
+                  ],
+                ),
+              );
+            }
             final c = cats[i];
             final selected = _categoryId == c.id;
             return InkWell(
@@ -994,6 +1119,37 @@ class _ApproveSheetState extends ConsumerState<_ApproveSheet> {
           },
         );
       },
+    );
+  }
+
+  Widget _newCategoryInput(ThemeData theme) {
+    return Row(
+      children: [
+        Expanded(
+          child: TextField(
+            controller: _newCategoryController,
+            autofocus: _showNewCategoryField,
+            textCapitalization: TextCapitalization.words,
+            textInputAction: TextInputAction.done,
+            decoration: InputDecoration(
+              hintText: tr('Type a new category name…'),
+              prefixIcon: const AppIcon(Icons.add_circle_outline_rounded),
+            ),
+            onSubmitted: (_) => _createOrSelectTypedCategory(),
+          ),
+        ),
+        const SizedBox(width: 8),
+        FilledButton.tonal(
+          onPressed: _creatingCategory ? null : _createOrSelectTypedCategory,
+          child: _creatingCategory
+              ? const SizedBox(
+                  width: 16,
+                  height: 16,
+                  child: CircularProgressIndicator(strokeWidth: 2),
+                )
+              : const Tr('Add'),
+        ),
+      ],
     );
   }
 

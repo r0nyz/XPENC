@@ -26,6 +26,7 @@ import '../features/data_export/backup_service.dart';
 import '../features/message_capture/capture_service.dart';
 import '../features/message_capture/message_source.dart';
 import '../features/message_capture/share_intake.dart';
+import '../features/message_capture/auto_sms_service.dart';
 import '../features/message_capture/sms_inbox.dart';
 import '../features/transactions/transaction_filters.dart';
 import 'card_statement.dart';
@@ -2066,6 +2067,13 @@ final captureServiceProvider = Provider<CaptureService>(
   (ref) => CaptureService(
     db: ref.watch(dbProvider),
     source: ref.watch(messageSourceProvider),
+  ),
+);
+
+final autoSmsServiceProvider = Provider<AutoSmsService>(
+  (ref) => AutoSmsService(
+    db: ref.watch(dbProvider),
+    inbox: ref.watch(smsInboxProvider),
   ),
 );
 
