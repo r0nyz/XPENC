@@ -48,6 +48,8 @@ class ReviewInboxScreen extends ConsumerStatefulWidget {
 }
 
 class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
+  bool _autoCategorizing = false;
+
   @override
   void initState() {
     super.initState();
@@ -60,6 +62,80 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
   Future<void> _refresh() async {
     await AiBridge.sync();
     if (mounted) ref.invalidate(aiSuggestionsProvider);
+  }
+
+  Future<void> _autoCategorize() async {
+    if (_autoCategorizing) return;
+    setState(() => _autoCategorizing = true);
+    try {
+      final result = await ref
+          .read(autoSmsServiceProvider)
+          .autoCategorizePending();
+      if (!mounted) return;
+      final mismatches = result.balanceMismatches;
+      await showAppDialog<void>(
+        context: context,
+        builder: (dialogCtx) => AlertDialog(
+          title: const Tr('Auto-categorize finished'),
+          content: Text(
+            [
+              if (result.posted > 0)
+                plural(
+                  result.posted,
+                  'Posted 1 transaction automatically.',
+                  'Posted {0} transactions automatically.',
+                )
+              else
+                tr('No new keyword or rule matches found.'),
+              plural(
+                result.remaining,
+                '1 card still needs your review.',
+                '{0} cards still need your review.',
+              ),
+              if (mismatches.isNotEmpty)
+                plural(
+                  mismatches.length,
+                  '1 bank account balance differs from SMS.',
+                  '{0} bank account balances differ from SMS.',
+                ),
+            ].join('\n\n'),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.of(dialogCtx).pop(),
+              child: const Tr('Done'),
+            ),
+            if (mismatches.isNotEmpty)
+              FilledButton(
+                onPressed: () async {
+                  Navigator.of(dialogCtx).pop();
+                  final updated = await showBalanceCrossCheckBatchDialog(
+                    context,
+                    db: ref.read(dbProvider),
+                    mismatches: mismatches,
+                  );
+                  if (mounted && updated > 0) {
+                    ScaffoldMessenger.of(context).showSnackBar(
+                      SnackBar(
+                        content: Text(
+                          plural(
+                            updated,
+                            'Updated 1 account balance',
+                            'Updated {0} account balances',
+                          ),
+                        ),
+                      ),
+                    );
+                  }
+                },
+                child: const Tr('Cross-check balances'),
+              ),
+          ],
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _autoCategorizing = false);
+    }
   }
 
   // The "Scan messages" action lived here until 1.1.0. With SMS capture
@@ -101,6 +177,9 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
                   p.status == PendingStatus.pending ||
                   p.status == PendingStatus.duplicate)
               .toList();
+          final pendingOnlyCount = needsReview
+              .where((p) => p.status == PendingStatus.pending)
+              .length;
           final autoFilled = all
               .where((p) => p.status == PendingStatus.autoFilled)
               .toList();
@@ -126,6 +205,10 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
               ],
               if (needsReview.isNotEmpty) ...[
                 _sectionHeader(theme, 'Needs review'),
+                if (pendingOnlyCount > 0)
+                  SliverToBoxAdapter(
+                    child: _autoCategorizeBanner(theme, pendingOnlyCount),
+                  ),
                 SliverList.builder(
                   itemCount: needsReview.length,
                   itemBuilder: (context, i) =>
@@ -157,6 +240,58 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
             const NavBarInsetSliver(),],
           );
         },
+      ),
+    );
+  }
+
+  Widget _autoCategorizeBanner(ThemeData theme, int count) {
+    final cs = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: AppCard(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              AppIcon(Icons.auto_awesome_rounded, color: cs.primary),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      plural(
+                        count,
+                        '1 message waiting',
+                        '{0} messages waiting',
+                      ),
+                      style: theme.textTheme.titleSmall,
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      tr('Match keywords, custom categories, and bank senders. '
+                          'Anything auto-filled can be undone.'),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.tonal(
+                onPressed: _autoCategorizing ? null : _autoCategorize,
+                child: _autoCategorizing
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Tr('Auto-sort'),
+              ),
+            ],
+          ),
+        ),
       ),
     );
   }

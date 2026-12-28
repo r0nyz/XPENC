@@ -248,6 +248,7 @@ class AutoSmsService {
     final expenseCats = await db.watchCategories(CategoryKind.expense).first;
     final incomeCats = await db.watchCategories(CategoryKind.income).first;
     final allCats = <CategoryRow>[...expenseCats, ...incomeCats];
+    var accounts = await db.watchAccounts().first;
 
     // 2) Scan past 90 days in chronological batches.
     var cursorSince = sinceStart;
@@ -292,12 +293,24 @@ class AutoSmsService {
               body: msg.body,
             );
             accountsCreated++;
+            accounts = await db.watchAccounts().first;
           }
+        } else {
+          // Many UPI debit SMS omit account last-4 digits; safely fall back
+          // when this bank has exactly one active non-card account.
+          matchedAccountId = _fallbackAccountForSender(
+            msg.sender,
+            rules,
+            accounts,
+          );
+        }
 
-          if (parsed.availableBalance != null) {
-            final prev = latestBalanceByAccount[matchedAccountId];
+        if (matchedAccountId != null && parsed.availableBalance != null) {
+          final targetId = _resolveBankAccountId(matchedAccountId, accounts);
+          if (targetId != null) {
+            final prev = latestBalanceByAccount[targetId];
             if (prev == null || msg.receivedAt.isAfter(prev.at)) {
-              latestBalanceByAccount[matchedAccountId] = (
+              latestBalanceByAccount[targetId] = (
                 at: msg.receivedAt,
                 balance: parsed.availableBalance!,
               );
@@ -367,6 +380,107 @@ class AutoSmsService {
     );
   }
 
+  /// Sweeps cards currently sitting in Review Inbox (`PendingStatus.pending`)
+  /// and auto-posts every card where both a category (learned rule, custom
+  /// category name, or expanded keywords) and a bank account match safely.
+  /// Never touches duplicates, screenshots, or account opening balances.
+  Future<({int posted, int remaining, List<SmsBalanceMismatch> balanceMismatches})>
+      autoCategorizePending() async {
+    final allPending = await db.watchAllPendingTxns().first;
+    final profiles = await db.ensureProfileTags();
+    final expenseCats = await db.watchCategories(CategoryKind.expense).first;
+    final incomeCats = await db.watchCategories(CategoryKind.income).first;
+    final allCats = <CategoryRow>[...expenseCats, ...incomeCats];
+    final rules = await db.watchSenderRules().first;
+    final accounts = await db.watchAccounts().first;
+
+    var posted = 0;
+    var remaining = 0;
+    final latestBalanceByAccount = <int, ({DateTime at, Money balance})>{};
+
+    for (final card in allPending) {
+      if (card.status != PendingStatus.pending) continue;
+      if (card.source == MessageSourceKind.screenshot) {
+        remaining++;
+        continue;
+      }
+
+      final amount = card.parsedAmount;
+      final direction = card.parsedDirection;
+      if (amount == null || direction == null) {
+        remaining++;
+        continue;
+      }
+
+      final parsed = ParsedMessage(
+        amount: amount,
+        direction: direction,
+        accountHint: card.parsedAccountHint,
+        merchant: card.parsedMerchant,
+        reference: card.parsedRef,
+        availableBalance: card.parsedBalance,
+        confidence: card.confidence,
+      );
+
+      int? matchedAccountId = card.matchedAccountId;
+      if (matchedAccountId == null && parsed.accountHint != null) {
+        matchedAccountId = (await db.accountByLast4(parsed.accountHint!))?.id;
+      }
+      matchedAccountId ??= _fallbackAccountForSender(
+        card.sender,
+        rules,
+        accounts,
+      );
+      if (matchedAccountId != null && card.matchedAccountId == null) {
+        await db.setPendingMatchedAccount(card.id, matchedAccountId);
+      }
+
+      if (matchedAccountId != null && parsed.availableBalance != null) {
+        final targetId = _resolveBankAccountId(matchedAccountId, accounts);
+        if (targetId != null) {
+          final prev = latestBalanceByAccount[targetId];
+          if (prev == null || card.receivedAt.isAfter(prev.at)) {
+            latestBalanceByAccount[targetId] = (
+              at: card.receivedAt,
+              balance: parsed.availableBalance!,
+            );
+          }
+        }
+      }
+
+      final didPost = await _trySmartPost(
+        card: card,
+        parsed: parsed,
+        rawBody: card.rawBody,
+        matchedAccountId: matchedAccountId,
+        categories: allCats,
+        profiles: profiles,
+      );
+      if (didPost) {
+        posted++;
+      } else {
+        remaining++;
+      }
+    }
+
+    final mismatches = <SmsBalanceMismatch>[];
+    for (final entry in latestBalanceByAccount.entries) {
+      final mismatch = await checkAccountBalance(
+        db,
+        accountId: entry.key,
+        bankBalance: entry.value.balance,
+        smsDate: entry.value.at,
+      );
+      if (mismatch != null) mismatches.add(mismatch);
+    }
+
+    return (
+      posted: posted,
+      remaining: remaining,
+      balanceMismatches: mismatches,
+    );
+  }
+
   /// Scans recent inbox senders and automatically enables any non-promotional
   /// sender that matches a known bank template or sends parseable bank SMS.
   Future<int> discoverAndEnableSenders({required DateTime since}) async {
@@ -421,6 +535,7 @@ class AutoSmsService {
 
     final rules = await db.watchSenderRules().first;
     final bankName = _bankNameFor(msg.sender, rules);
+    final accounts = await db.watchAccounts().first;
 
     var createdAccount = false;
     int? matchedAccountId;
@@ -436,6 +551,12 @@ class AutoSmsService {
         );
         createdAccount = true;
       }
+    } else {
+      matchedAccountId = _fallbackAccountForSender(
+        msg.sender,
+        rules,
+        accounts,
+      );
     }
 
     final pendingId = await db.ingestMessage(msg, parsed);
@@ -481,6 +602,11 @@ class AutoSmsService {
     );
   }
 
+  /// Minimum confidence required to auto-post. Verified Indian bank sender
+  /// IDs start at 60 (40 base + 20 bank sender), so UPI alerts without `last4`
+  /// can still auto-post when both account and category match cleanly.
+  static const _verifiedBankMinConfidence = 60;
+
   Future<bool> _trySmartPost({
     required PendingTxnRow card,
     required ParsedMessage parsed,
@@ -489,7 +615,10 @@ class AutoSmsService {
     required List<CategoryRow> categories,
     required ({int personalId, int workId}) profiles,
   }) async {
-    if (parsed.confidence < kAutoApproveMinConfidence) return false;
+    final minConfidence = MessageParser.looksLikeBankSender(card.sender)
+        ? _verifiedBankMinConfidence
+        : kAutoApproveMinConfidence;
+    if (parsed.confidence < minConfidence) return false;
     if (card.status == PendingStatus.duplicate) return false;
     if (card.source == MessageSourceKind.screenshot) return false;
 
@@ -546,6 +675,41 @@ class AutoSmsService {
     } on ArgumentError {
       return false;
     }
+  }
+
+  /// Resolves a linked debit card to its parent bank account ID, or returns
+  /// `null` for standalone credit cards whose SMS shows credit limit instead.
+  static int? _resolveBankAccountId(int accountId, List<AccountRow> accounts) {
+    final byId = {for (final a in accounts) a.id: a};
+    final raw = byId[accountId];
+    if (raw == null) return null;
+    final target = raw.linkedAccountId == null
+        ? raw
+        : (byId[raw.linkedAccountId!] ?? raw);
+    if (target.type == AccountType.card || target.linkedAccountId != null) {
+      return null;
+    }
+    return target.id;
+  }
+
+  /// Fallback when an SMS omits account last-4 digits: match if the user has
+  /// exactly one active non-card bank account with the sender's bank name.
+  static int? _fallbackAccountForSender(
+    String sender,
+    List<SenderRuleRow> rules,
+    List<AccountRow> accounts,
+  ) {
+    final bankName = _bankNameFor(sender, rules).trim().toLowerCase();
+    if (bankName.isEmpty) return null;
+    final matches = [
+      for (final a in accounts)
+        if (!a.isArchived &&
+            a.type == AccountType.bank &&
+            a.linkedAccountId == null &&
+            (a.bankName ?? '').trim().toLowerCase() == bankName)
+          a,
+    ];
+    return matches.length == 1 ? matches.single.id : null;
   }
 
   Future<int> _createAccountForSms({
