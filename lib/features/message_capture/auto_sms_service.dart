@@ -6,6 +6,7 @@ import '../../data/tables.dart';
 import 'parser/bank_message.dart';
 import 'parser/bank_templates.dart';
 import 'parser/category_guesser.dart';
+import 'parser/investment_detector.dart';
 import 'parser/message_parser.dart';
 import 'sms_inbox.dart';
 
@@ -19,6 +20,7 @@ class AutoSmsResult {
     this.autoPosted = 0,
     this.needsReview = 0,
     this.balancesSynced = 0,
+    this.investmentsDetected = 0,
     this.reason,
   });
 
@@ -29,6 +31,7 @@ class AutoSmsResult {
   final int autoPosted;
   final int needsReview;
   final int balancesSynced;
+  final int investmentsDetected;
   final String? reason;
 
   bool get didRun => reason == null;
@@ -43,6 +46,7 @@ class IncomingSmsOutcome {
     required this.createdAccount,
     this.suggestedCategoryId,
     this.suggestedProfile = CategoryGuesser.personalProfile,
+    this.suggestedInvestment,
   });
 
   final PendingTxnRow pending;
@@ -50,6 +54,7 @@ class IncomingSmsOutcome {
   final bool createdAccount;
   final int? suggestedCategoryId;
   final String suggestedProfile;
+  final InvestmentMatch? suggestedInvestment;
 }
 
 /// Automates XPENC's SMS reader end-to-end (100% on-device):
@@ -135,6 +140,7 @@ class AutoSmsService {
     var autoPosted = 0;
     var needsReview = 0;
     var accountsCreated = 0;
+    var investmentsDetected = 0;
     DateTime? latestProcessed;
 
     // Remember newly created account IDs and the latest SMS balance seen per
@@ -157,6 +163,18 @@ class AutoSmsService {
 
         final parsed = parser.parse(msg);
         if (parsed is! ParsedMessage) continue;
+
+        final investment = InvestmentDetector.detect(
+          parsed,
+          rawBody: msg.body,
+        );
+        if (investment != null) {
+          investmentsDetected++;
+          await _ensureInvestmentCategoryFor(
+            investment: investment,
+            allCats: allCats,
+          );
+        }
 
         // Auto-create account if last4 is present and doesn't exist yet.
         int? matchedAccountId;
@@ -270,6 +288,7 @@ class AutoSmsService {
       autoPosted: autoPosted,
       needsReview: needsReview,
       balancesSynced: balancesSynced,
+      investmentsDetected: investmentsDetected,
     );
   }
 
@@ -367,6 +386,8 @@ class AutoSmsService {
     final pending = await db.pendingById(pendingId);
     if (pending == null) return null;
 
+    final investment = InvestmentDetector.detect(parsed, rawBody: msg.body);
+
     // Determine best category suggestion: learned merchant rule first, then
     // offline keyword guesser.
     final kind = parsed.direction == TxDirection.credit
@@ -387,6 +408,12 @@ class AutoSmsService {
         cats,
         rawBody: msg.body,
       )?.id;
+      if (suggestedCategoryId == null && investment != null) {
+        suggestedCategoryId = await _ensureInvestmentCategoryFor(
+          investment: investment,
+          allCats: cats,
+        );
+      }
     }
 
     final suggestedProfile = CategoryGuesser.guessProfileName(
@@ -400,7 +427,48 @@ class AutoSmsService {
       createdAccount: createdAccount,
       suggestedCategoryId: suggestedCategoryId,
       suggestedProfile: suggestedProfile,
+      suggestedInvestment: investment,
     );
+  }
+
+  Future<int?> _ensureInvestmentCategoryFor({
+    required InvestmentMatch investment,
+    required List<CategoryRow> allCats,
+  }) async {
+    final kind = investment.isCredit
+        ? CategoryKind.income
+        : CategoryKind.expense;
+    final name = investment.isCredit
+        ? (investment.kind == InvestmentKind.redemption
+              ? CategoryGuesser.investmentReturnsCategoryName
+              : 'Interest')
+        : CategoryGuesser.investmentsCategoryName;
+    final target = name.toLowerCase();
+    for (final c in allCats) {
+      if (c.kind == kind &&
+          !c.isArchived &&
+          c.name.trim().toLowerCase() == target) {
+        return c.id;
+      }
+    }
+    final existing = await db.watchCategories(kind).first;
+    for (final c in existing) {
+      if (!c.isArchived && c.name.trim().toLowerCase() == target) {
+        if (!allCats.any((e) => e.id == c.id)) allCats.add(c);
+        return c.id;
+      }
+    }
+    final id = await db.addCategory(
+      name: name,
+      kind: kind,
+      colorValue: investment.isCredit ? 0xFF059669 : 0xFF4F46E5,
+      iconKey: 'stocks',
+    );
+    final created = await db.categoryById(id);
+    if (created != null && !allCats.any((e) => e.id == created.id)) {
+      allCats.add(created);
+    }
+    return id;
   }
 
   Future<bool> _trySmartPost({
