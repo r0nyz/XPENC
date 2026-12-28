@@ -1,6 +1,7 @@
 import '../../../data/database.dart';
 import '../../../data/tables.dart';
 import 'bank_message.dart';
+import 'investment_detector.dart';
 
 /// Offline keyword matcher that suggests a default XPENC category and a
 /// Personal/Work profile from a parsed bank SMS. Never touches the network.
@@ -350,10 +351,32 @@ class CategoryGuesser {
     return parts.join(' ').toLowerCase();
   }
 
+  static const investmentsCategoryName = 'Investments';
+  static const investmentReturnsCategoryName = 'Investment Returns';
+
+  /// Detects an investment debit/credit (SIP, MF, broker, PPF/NPS/EPF, FD/RD,
+  /// redemption, dividend, interest payout).
+  static InvestmentMatch? guessInvestment(
+    ParsedMessage parsed, {
+    String? rawBody,
+  }) => InvestmentDetector.detect(parsed, rawBody: rawBody);
+
   /// Suggests a category name matching XPENC's default categories, or `null`
-  /// when no strong keyword matched. Checks merchant first (higher signal)
-  /// before falling back to the full SMS body.
+  /// when no strong keyword matched. Checks investment patterns first so
+  /// e.g. "MF auto-debit" or "Paytm Money" isn't misread as Transport/Bills,
+  /// then checks merchant (higher signal) before falling back to SMS body.
   static String? guessCategoryName(ParsedMessage parsed, {String? rawBody}) {
+    final inv = InvestmentDetector.detect(parsed, rawBody: rawBody);
+    if (inv != null) {
+      if (parsed.direction == TxDirection.credit) {
+        if (inv.kind == InvestmentKind.redemption) {
+          return investmentReturnsCategoryName;
+        }
+        return 'Interest';
+      }
+      return investmentsCategoryName;
+    }
+
     final rules = parsed.direction == TxDirection.credit
         ? _incomeRules
         : _expenseRules;

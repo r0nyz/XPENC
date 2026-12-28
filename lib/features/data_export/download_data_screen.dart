@@ -151,11 +151,13 @@ class _DownloadDataScreenState extends ConsumerState<DownloadDataScreen> {
           const SizedBox(height: 12),
           _ActionCard(
             icon: Icons.table_chart_outlined,
-            title: tr('From a bank CSV statement'),
-            subtitle:
-                tr("Adds transactions from a bank's exported .csv statement "
-                "into an account you choose — doesn't touch anything else."),
-            buttonLabel: tr('Import CSV'),
+            title: tr('From a bank statement (CSV / XLSX / PDF)'),
+            subtitle: tr(
+              'Adds transactions from a .csv, .xlsx, or unencrypted .pdf '
+              'statement into an account — with duplicate check, '
+              'auto-categorization, and balance reconciliation.',
+            ),
+            buttonLabel: tr('Import statement'),
             busy: false,
             enabled: !_busy,
             onPressed: () => context.push('/import-csv'),

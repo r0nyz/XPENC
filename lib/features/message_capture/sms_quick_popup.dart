@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -9,11 +11,16 @@ import '../../core/widgets/app_surfaces.dart';
 import '../../core/widgets/money_text.dart';
 import '../../core/widgets/nav_bar_inset.dart';
 import '../../data/database.dart';
+import '../../data/investments_db.dart';
 import '../../data/modes_db.dart';
 import '../../data/providers.dart';
 import '../../data/tables.dart';
+import 'merchant_alias.dart';
+import 'merchant_alias_store.dart';
 import 'parser/bank_message.dart';
 import 'parser/category_guesser.dart';
+import 'parser/investment_detector.dart';
+import 'smart_capture_analyzers.dart';
 
 /// Opens the quick transaction popup for a newly arrived (or queued) bank SMS
 /// styled to match XPENC's original Review Inbox sheet (`_ApproveSheet`),
@@ -78,14 +85,27 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
   bool _saving = false;
   bool _creatingCategory = false;
   bool _showNewCategoryField = false;
+  bool _logToInvestments = false;
+  int? _selectedHoldingId;
+  InvestmentMatch? _investmentMatch;
+  bool _markAsTransfer = false;
+  int? _transferToAccountId;
+  bool _splitWithPerson = false;
+  int? _splitPersonId;
+  bool _splitHalf = true;
+  bool _reimbursable = false;
 
   late final TextEditingController _payeeController = TextEditingController(
-    text: widget.pending.parsedMerchant ?? '',
+    text: MerchantAlias.clean(widget.pending.parsedMerchant),
   );
   final TextEditingController _newCategoryController = TextEditingController();
+  late final TextEditingController _holdingNameController =
+      TextEditingController();
+  final TextEditingController _unitsController = TextEditingController();
 
   PendingTxnRow get _p => widget.pending;
   bool get _isOut => _p.parsedDirection != TxDirection.credit;
+  bool get _isMandate => SubscriptionDetector.isMandateMessage(_p.rawBody);
   String? get _merchant {
     final t = _payeeController.text.trim();
     return t.isEmpty ? null : t;
@@ -94,6 +114,26 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
   @override
   void initState() {
     super.initState();
+    _investmentMatch = _p.parsedAmount == null || _p.parsedDirection == null
+        ? InvestmentDetector.detectText(
+            '${_p.parsedMerchant ?? ''} ${_p.rawBody}',
+            isCredit: !_isOut,
+          )
+        : InvestmentDetector.detect(
+            ParsedMessage(
+              amount: _p.parsedAmount!,
+              direction: _p.parsedDirection!,
+              confidence: _p.confidence,
+              merchant: _p.parsedMerchant,
+            ),
+            rawBody: _p.rawBody,
+          );
+    _holdingNameController.text =
+        _investmentMatch?.suggestedHoldingName ??
+        (_p.parsedMerchant?.trim().isNotEmpty == true
+            ? _p.parsedMerchant!.trim()
+            : 'Investment');
+    unawaited(_applyCustomAlias());
     if (_categoryId == null) {
       _prefillCategory();
     } else {
@@ -101,10 +141,24 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
     }
   }
 
+  Future<void> _applyCustomAlias() async {
+    final raw = _p.parsedMerchant;
+    if (raw == null || raw.trim().isEmpty) return;
+    final aliases = await MerchantAliasStore.load();
+    if (!mounted || aliases.isEmpty) return;
+    final cleaned = MerchantAlias.clean(raw, customAliases: aliases);
+    final defaultCleaned = MerchantAlias.clean(raw);
+    if (cleaned != defaultCleaned && _payeeController.text == defaultCleaned) {
+      setState(() => _payeeController.text = cleaned);
+    }
+  }
+
   @override
   void dispose() {
     _payeeController.dispose();
     _newCategoryController.dispose();
+    _holdingNameController.dispose();
+    _unitsController.dispose();
     super.dispose();
   }
 
@@ -227,6 +281,47 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
       return;
     }
 
+    if (_markAsTransfer) {
+      final toAccountId = _transferToAccountId;
+      if (toAccountId == null || toAccountId == accountId) {
+        messenger.showSnackBar(
+          SnackBar(content: Text(tr('Choose a different destination account'))),
+        );
+        return;
+      }
+      final amount = _p.parsedAmount;
+      if (amount == null || !amount.isPositive) {
+        messenger.showSnackBar(
+          SnackBar(content: Text(tr('Missing transaction amount'))),
+        );
+        return;
+      }
+      setState(() => _saving = true);
+      try {
+        final db = ref.read(dbProvider);
+        await db.addTransaction(
+          type: TxType.transfer,
+          amount: amount,
+          accountId: _isOut ? accountId : toAccountId,
+          toAccountId: _isOut ? toAccountId : accountId,
+          date: _p.receivedAt,
+          note: _merchant ?? 'Transfer from SMS',
+        );
+        await db.setPendingStatus(_p.id, PendingStatus.approved);
+        if (!mounted) return;
+        navigator.pop(true);
+        messenger.showSnackBar(
+          SnackBar(content: Text(tr('Saved as Transfer'))),
+        );
+      } catch (e) {
+        if (mounted) {
+          setState(() => _saving = false);
+          messenger.showSnackBar(SnackBar(content: Text(e.toString())));
+        }
+      }
+      return;
+    }
+
     // If the user typed a new category name and tapped Save directly, create
     // it first so they don't need an extra tap.
     int? categoryId = _categoryId;
@@ -310,12 +405,56 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
       final currentTags = (await db.tagIdsForTransaction(txId)).toSet()
         ..remove(otherTagId)
         ..add(selectedTagId);
+      if (_reimbursable) {
+        final allTags = await db.watchTags().first;
+        var reimbId = allTags
+            .where((t) => t.name.trim().toLowerCase() == 'reimbursable')
+            .firstOrNull
+            ?.id;
+        reimbId ??= await db.addTag(
+          name: 'Reimbursable',
+          colorValue: 0xFFF59E0B,
+        );
+        currentTags.add(reimbId);
+      }
       await db.setTransactionTags(txId, currentTags);
+
+      if (_splitWithPerson &&
+          _splitPersonId != null &&
+          _isOut &&
+          (_p.parsedAmount?.isPositive ?? false)) {
+        final fullPaise = _p.parsedAmount!.paise;
+        final owedPaise = _splitHalf ? (fullPaise / 2).round() : fullPaise;
+        if (owedPaise > 0) {
+          // Intentionally omits accountId: the real SMS expense already
+          // deducted the account balance.
+          await db.addPersonEntry(
+            personId: _splitPersonId!,
+            direction: PersonDirection.theyOwe,
+            amount: Money(owedPaise),
+            date: _p.receivedAt,
+            note: payee == null
+                ? 'Split from SMS'
+                : (_splitHalf ? '50/50 split: $payee' : 'Paid for: $payee'),
+          );
+        }
+      }
+
+      var holdingSynced = false;
+      if (_logToInvestments && (_p.parsedAmount?.isPositive ?? false)) {
+        holdingSynced = await _syncHoldingIfRequested(db, _p.parsedAmount!);
+      }
 
       if (!mounted) return;
       navigator.pop(true);
       messenger.showSnackBar(
-        SnackBar(content: Text(tr('Saved to {0}', [_profile]))),
+        SnackBar(
+          content: Text(
+            holdingSynced
+                ? tr('Saved to {0} & Investments', [_profile])
+                : tr('Saved to {0}', [_profile]),
+          ),
+        ),
       );
     } catch (e) {
       if (mounted) {
@@ -323,6 +462,58 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
         messenger.showSnackBar(SnackBar(content: Text(e.toString())));
       }
     }
+  }
+
+  Future<bool> _syncHoldingIfRequested(AppDatabase db, Money amount) async {
+    final rupees = amount.paise / 100.0;
+    final parsedUnits = double.tryParse(_unitsController.text.trim());
+    final qty = (parsedUnits != null && parsedUnits > 0) ? parsedUnits : 1.0;
+    final unitPrice = rupees / qty;
+
+    if (_selectedHoldingId != null) {
+      if (_isOut) {
+        await db.buyMore(
+          _selectedHoldingId!,
+          quantity: qty,
+          price: unitPrice,
+          at: _p.receivedAt,
+        );
+      } else {
+        await db.sellHolding(
+          _selectedHoldingId!,
+          quantity: qty,
+          price: unitPrice,
+          at: _p.receivedAt,
+        );
+      }
+      return true;
+    }
+
+    if (!_isOut) return false;
+    final groupName =
+        _investmentMatch?.kind.defaultGroupName ?? 'Investments';
+    final groups = await db.watchInvestmentGroups().first;
+    var groupId = groups
+        .where((g) => g.name.trim().toLowerCase() == groupName.toLowerCase())
+        .firstOrNull
+        ?.id;
+    groupId ??= await db.addInvestmentGroup(
+      name: groupName,
+      colorValue: 0xFF4F46E5,
+      iconKey: 'stocks',
+    );
+    final holdingName = _holdingNameController.text.trim().isNotEmpty
+        ? _holdingNameController.text.trim()
+        : (_investmentMatch?.suggestedHoldingName ?? 'Investment');
+    await db.addHolding(
+      groupId: groupId,
+      name: holdingName,
+      quantity: qty,
+      buyPrice: unitPrice,
+      boughtAt: _p.receivedAt,
+      note: 'Logged from SMS',
+    );
+    return true;
   }
 
   Future<void> _dismiss() async {
@@ -488,11 +679,25 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
               ],
               const SizedBox(height: 8),
               _categoryGrid(theme, kind),
+              if (_isOut && _categoryId != null && !_markAsTransfer) ...[
+                const SizedBox(height: 10),
+                _budgetNudgeCard(theme, _categoryId!, amount),
+              ],
               const SizedBox(height: 12),
               _newCategoryInput(theme),
               if (_merchant != null) ...[
                 const SizedBox(height: 12),
                 _rememberTile(theme),
+              ],
+              if (_isMandate) ...[
+                const SizedBox(height: 12),
+                _mandateBadge(theme),
+              ],
+              const SizedBox(height: 12),
+              _quickActionsCard(theme),
+              if (!_markAsTransfer) ...[
+                const SizedBox(height: 12),
+                _investmentLinkCard(theme),
               ],
               const SizedBox(height: 12),
               AppCard(
@@ -864,6 +1069,334 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
             color: theme.colorScheme.onSurfaceVariant,
           ),
         ),
+      ),
+    );
+  }
+
+  Widget _investmentLinkCard(ThemeData theme) {
+    final cs = theme.colorScheme;
+    final inv = _investmentMatch;
+    final title = inv != null
+        ? tr('Investment detected: {0}', [inv.badgeLabel])
+        : tr('Also log in Investments');
+    final subtitle = _isOut
+        ? tr('Add this buy/SIP to a holding in your Investments tab.')
+        : tr('Record this redemption/sale on an existing holding.');
+
+    return AppCard(
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SwitchListTile(
+            value: _logToInvestments,
+            onChanged: (v) => setState(() => _logToInvestments = v),
+            secondary: AppIcon(
+              Icons.trending_up_rounded,
+              color: inv != null ? const Color(0xFF4F46E5) : cs.onSurfaceVariant,
+            ),
+            title: Text(
+              title,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            subtitle: Text(
+              subtitle,
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ),
+          if (_logToInvestments)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+              child: StreamBuilder<List<HoldingRow>>(
+                stream: ref.read(dbProvider).watchHoldings(),
+                builder: (context, snapshot) {
+                  final holdings = (snapshot.data ?? const <HoldingRow>[])
+                      .where((h) => !h.isClosed)
+                      .toList();
+                  final validSelected = holdings.any(
+                    (h) => h.id == _selectedHoldingId,
+                  )
+                      ? _selectedHoldingId
+                      : null;
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      DropdownButtonFormField<int?>(
+                        initialValue: validSelected,
+                        decoration: InputDecoration(
+                          labelText: tr('Holding'),
+                          isDense: true,
+                        ),
+                        items: [
+                          if (_isOut)
+                            DropdownMenuItem<int?>(
+                              value: null,
+                              child: Text(tr('+ Create new holding')),
+                            ),
+                          for (final h in holdings)
+                            DropdownMenuItem<int?>(
+                              value: h.id,
+                              child: Text(h.name),
+                            ),
+                        ],
+                        onChanged: (v) =>
+                            setState(() => _selectedHoldingId = v),
+                      ),
+                      if (validSelected == null && _isOut) ...[
+                        const SizedBox(height: 10),
+                        TextField(
+                          controller: _holdingNameController,
+                          textCapitalization: TextCapitalization.words,
+                          decoration: InputDecoration(
+                            labelText: tr('New holding name'),
+                            isDense: true,
+                          ),
+                        ),
+                      ],
+                      const SizedBox(height: 10),
+                      TextField(
+                        controller: _unitsController,
+                        keyboardType: const TextInputType.numberWithOptions(
+                          decimal: true,
+                        ),
+                        decoration: InputDecoration(
+                          labelText: tr('Units (optional, defaults to 1)'),
+                          isDense: true,
+                        ),
+                      ),
+                    ],
+                  );
+                },
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _mandateBadge(ThemeData theme) {
+    final cs = theme.colorScheme;
+    return AppCard(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            AppIcon(
+              Icons.autorenew_rounded,
+              size: 18,
+              color: cs.primary,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                tr('Recurring / UPI Autopay mandate detected — consider adding an Auto rule.'),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _budgetNudgeCard(ThemeData theme, int categoryId, Money thisAmount) {
+    final cs = theme.colorScheme;
+    final budgets = ref.watch(budgetsProvider).valueOrNull ?? const <BudgetRow>[];
+    final budget = budgets
+        .where((b) => b.isActive && b.categoryId == categoryId)
+        .firstOrNull;
+    if (budget == null) return const SizedBox.shrink();
+
+    final txns =
+        ref.watch(allTransactionsProvider).valueOrNull ?? const <TransactionRow>[];
+    final now = _p.receivedAt;
+    var spent = const Money.zero();
+    for (final t in txns) {
+      if (t.type != TxType.expense || t.categoryId != categoryId) continue;
+      if (t.date.year == now.year && t.date.month == now.month) {
+        spent += t.amount;
+      }
+    }
+    final projected = _p.createdTransactionId == null ? spent + thisAmount : spent;
+    final remaining = budget.amount - projected;
+    final over = remaining.isNegative;
+
+    return AppCard(
+      margin: EdgeInsets.zero,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
+        child: Row(
+          children: [
+            AppIcon(
+              over ? Icons.warning_amber_rounded : Icons.pie_chart_outline_rounded,
+              size: 18,
+              color: over ? AppColors.expense : AppColors.income,
+            ),
+            const SizedBox(width: 10),
+            Expanded(
+              child: Text(
+                over
+                    ? tr('After this: over budget by {0}', [
+                        MoneyFormat.symbol(remaining.abs),
+                      ])
+                    : tr('After this: {0} left in this month\'s budget', [
+                        MoneyFormat.symbol(remaining),
+                      ]),
+                style: theme.textTheme.bodySmall?.copyWith(
+                  fontWeight: FontWeight.w600,
+                  color: over ? AppColors.expense : cs.onSurface,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _quickActionsCard(ThemeData theme) {
+    final cs = theme.colorScheme;
+    final accounts =
+        ref.watch(balanceAccountsProvider).valueOrNull ?? const <AccountRow>[];
+    final otherAccounts = accounts.where((a) => a.id != _accountId).toList();
+    final persons =
+        ref.watch(personsProvider).valueOrNull ?? const <PersonRow>[];
+
+    return AppCard(
+      margin: EdgeInsets.zero,
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          SwitchListTile(
+            value: _markAsTransfer,
+            onChanged: (v) => setState(() {
+              _markAsTransfer = v;
+              if (v) {
+                _splitWithPerson = false;
+                _logToInvestments = false;
+              }
+            }),
+            secondary: AppIcon(
+              Icons.swap_horiz_rounded,
+              color: cs.onSurfaceVariant,
+            ),
+            title: const Tr('Mark as self-transfer / CC bill'),
+            subtitle: Tr(
+              'Moves money between two accounts instead of spending.',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: cs.onSurfaceVariant,
+              ),
+            ),
+          ),
+          if (_markAsTransfer)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+              child: DropdownButtonFormField<int?>(
+                initialValue: otherAccounts.any((a) => a.id == _transferToAccountId)
+                    ? _transferToAccountId
+                    : null,
+                decoration: InputDecoration(
+                  labelText: _isOut
+                      ? tr('To account')
+                      : tr('From account'),
+                  isDense: true,
+                ),
+                items: [
+                  for (final a in otherAccounts)
+                    DropdownMenuItem<int?>(
+                      value: a.id,
+                      child: Text(a.name),
+                    ),
+                ],
+                onChanged: (v) => setState(() => _transferToAccountId = v),
+              ),
+            ),
+          if (!_markAsTransfer) ...[
+            const Divider(height: 1),
+            SwitchListTile(
+              value: _reimbursable,
+              onChanged: (v) => setState(() => _reimbursable = v),
+              secondary: AppIcon(
+                Icons.receipt_long_outlined,
+                color: cs.onSurfaceVariant,
+              ),
+              title: const Tr('Reimbursable'),
+              subtitle: Tr(
+                'Adds the "Reimbursable" tag for pending work/expense claims.',
+                style: theme.textTheme.bodySmall?.copyWith(
+                  color: cs.onSurfaceVariant,
+                ),
+              ),
+            ),
+            if (_isOut && persons.isNotEmpty) ...[
+              const Divider(height: 1),
+              SwitchListTile(
+                value: _splitWithPerson,
+                onChanged: (v) => setState(() => _splitWithPerson = v),
+                secondary: AppIcon(
+                  Icons.group_outlined,
+                  color: cs.onSurfaceVariant,
+                ),
+                title: const Tr('Split / They owe me'),
+                subtitle: Tr(
+                  'Adds a receivable entry under Persons without double-deducting.',
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: cs.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              if (_splitWithPerson)
+                Padding(
+                  padding: const EdgeInsets.fromLTRB(16, 0, 16, 16),
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: [
+                      DropdownButtonFormField<int?>(
+                        initialValue: persons.any((p) => p.id == _splitPersonId)
+                            ? _splitPersonId
+                            : null,
+                        decoration: InputDecoration(
+                          labelText: tr('Person'),
+                          isDense: true,
+                        ),
+                        items: [
+                          for (final p in persons)
+                            DropdownMenuItem<int?>(
+                              value: p.id,
+                              child: Text(p.name),
+                            ),
+                        ],
+                        onChanged: (v) => setState(() => _splitPersonId = v),
+                      ),
+                      const SizedBox(height: 10),
+                      SegmentedButton<bool>(
+                        segments: const [
+                          ButtonSegment(value: true, label: Tr('50 / 50')),
+                          ButtonSegment(
+                            value: false,
+                            label: Tr('Full (they owe all)'),
+                          ),
+                        ],
+                        selected: {_splitHalf},
+                        showSelectedIcon: false,
+                        onSelectionChanged: (s) =>
+                            setState(() => _splitHalf = s.first),
+                      ),
+                    ],
+                  ),
+                ),
+            ],
+          ],
+        ],
       ),
     );
   }

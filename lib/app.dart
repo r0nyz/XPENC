@@ -31,6 +31,7 @@ import 'core/platform/platform_features.dart';
 import 'features/connector/ai_suggestion_card.dart' show aiSuggestionsProvider;
 import 'features/connector/connector_controller.dart';
 import 'features/connector/connector_inbox_runner.dart';
+import 'features/message_capture/notification_capture.dart';
 import 'features/message_capture/parser/bank_message.dart';
 import 'features/message_capture/share_intake.dart';
 import 'features/message_capture/sms_inbox.dart';
@@ -106,6 +107,7 @@ class _XpencAppState extends ConsumerState<XpencApp>
   /// whenever the app is in the foreground.
   DateTime? _pausedAt;
   StreamSubscription<RawMessage>? _liveSmsSub;
+  StreamSubscription<RawMessage>? _liveNotificationSub;
   RawMessage? _pendingSmsPopup;
 
   @override
@@ -118,6 +120,7 @@ class _XpencAppState extends ConsumerState<XpencApp>
   @override
   void dispose() {
     _liveSmsSub?.cancel();
+    _liveNotificationSub?.cancel();
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
@@ -456,6 +459,10 @@ class _XpencAppState extends ConsumerState<XpencApp>
   }
 
   void _startLiveSmsListener() {
+    _liveNotificationSub ??= NotificationCapture.stream.listen(
+      (msg) => unawaited(_handleIncomingSms(msg)),
+      onError: (Object _) {},
+    );
     if (_liveSmsSub != null || !PlatformFeatures.smsCapture) return;
     _liveSmsSub = LiveSmsBridge.incoming().listen(
       (msg) => unawaited(_handleIncomingSms(msg)),

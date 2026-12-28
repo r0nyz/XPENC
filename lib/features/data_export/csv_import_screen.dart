@@ -1,5 +1,6 @@
 import 'dart:convert';
 import 'dart:io';
+import 'dart:typed_data';
 
 import 'package:csv/csv.dart';
 import 'package:file_picker/file_picker.dart';
@@ -9,9 +10,15 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/app_icons.dart';
 import '../../core/money.dart';
 import '../../core/widgets/app_surfaces.dart';
+import '../../data/database.dart';
 import '../../data/providers.dart';
 import '../../data/tables.dart';
+import '../message_capture/parser/bank_message.dart';
+import '../message_capture/parser/category_guesser.dart';
 import 'csv_import.dart';
+import 'pdf_statement_reader.dart';
+import 'statement_dedup.dart';
+import 'xlsx_statement_reader.dart';
 import '../../core/widgets/nav_bar_inset.dart';
 import '../../core/l10n/l10n.dart';
 
@@ -54,7 +61,19 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
 
   int? _accountId;
   bool _busy = false;
+  bool _autoCategorize = true;
+  bool _skipDuplicates = true;
+  bool _showAllRows = false;
+  Set<int> _excludedRows = <int>{};
+  final TextEditingController _closingBalanceController =
+      TextEditingController();
   _ImportSummary? _summary;
+
+  @override
+  void dispose() {
+    _closingBalanceController.dispose();
+    super.dispose();
+  }
 
   CsvColumnMapping? get _mapping {
     final dateColumn = _dateColumn;
@@ -97,7 +116,7 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
       picked = await FilePicker.platform.pickFiles(
         withData: true,
         type: FileType.custom,
-        allowedExtensions: ['csv'],
+        allowedExtensions: ['csv', 'xlsx', 'xls', 'pdf'],
       );
     } catch (e) {
       if (!mounted) return;
@@ -111,12 +130,27 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
     if (picked == null || picked.files.isEmpty) return;
 
     final file = picked.files.single;
-    String content;
+    final ext = (file.extension ?? '').toLowerCase();
+    if (ext == 'xls') {
+      if (!mounted) return;
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          const SnackBar(
+            content: Tr(
+              'Legacy binary .xls is not supported directly — re-save as .xlsx or .csv from Excel/Sheets.',
+            ),
+          ),
+        );
+      return;
+    }
+
+    Uint8List bytes;
     try {
       if (file.bytes != null) {
-        content = utf8.decode(file.bytes!, allowMalformed: true);
+        bytes = file.bytes!;
       } else if (file.path != null) {
-        content = await File(file.path!).readAsString();
+        bytes = await File(file.path!).readAsBytes();
       } else {
         throw FormatException(tr('empty selection'));
       }
@@ -128,7 +162,53 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
       return;
     }
 
-    final rows = Csv().decode(content);
+    List<List<dynamic>> rows;
+    String? detectedClosingBalance;
+    try {
+      if (ext == 'xlsx') {
+        rows = XlsxStatementReader.readRows(bytes);
+      } else if (ext == 'pdf') {
+        final pdfResult = PdfStatementReader.read(bytes);
+        switch (pdfResult) {
+          case PdfStatementPasswordProtected():
+            if (!mounted) return;
+            messenger
+              ..hideCurrentSnackBar()
+              ..showSnackBar(
+                const SnackBar(
+                  content: Tr(
+                    'This PDF is password-protected. Unlock/save an unencrypted copy or export CSV/XLSX from your bank.',
+                  ),
+                ),
+              );
+            return;
+          case PdfStatementUnreadable(:final reason):
+            if (!mounted) return;
+            messenger
+              ..hideCurrentSnackBar()
+              ..showSnackBar(SnackBar(content: Text(reason)));
+            return;
+          case PdfStatementRows(
+            rows: final pdfRows,
+            detectedClosingBalance: final pdfClosing,
+          ):
+            rows = pdfRows;
+            detectedClosingBalance = pdfClosing;
+        }
+      } else {
+        final content = utf8.decode(bytes, allowMalformed: true);
+        rows = Csv().decode(content);
+      }
+    } catch (e) {
+      if (!mounted) return;
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(content: Text(tr("Couldn't parse that file: {0}", [e]))),
+        );
+      return;
+    }
+
     if (rows.length < 2) {
       if (!mounted) return;
       messenger
@@ -148,6 +228,8 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
       _headers = headers;
       _dataRows = rows.skip(1).toList();
       _summary = null;
+      _excludedRows = <int>{};
+      _showAllRows = false;
       _dateColumn = guess?.dateColumn;
       _noteColumn = guess?.noteColumn;
       _categoryColumn = guess?.categoryColumn;
@@ -156,21 +238,44 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
       _debitColumn = guess?.debitColumn;
       _creditColumn = guess?.creditColumn;
       _decimalSeparator = CsvDecimalSeparator.dot;
+      _closingBalanceController.text = detectedClosingBalance ?? '';
       _redetectDecimalSeparator();
     });
   }
 
-  Future<void> _import() async {
+  String? _effectiveCategoryName(CsvImportRow row) {
+    if (row.category != null && row.category!.trim().isNotEmpty) {
+      return row.category!.trim();
+    }
+    if (!_autoCategorize || row.amount == null) return null;
+    final dir = row.amount!.isNegative
+        ? TxDirection.debit
+        : TxDirection.credit;
+    return CategoryGuesser.guessCategoryName(
+      ParsedMessage(
+        amount: row.amount!.abs,
+        direction: dir,
+        confidence: 80,
+        merchant: row.note,
+      ),
+      rawBody: row.note,
+    );
+  }
+
+  Future<void> _import({
+    required List<CsvImportRow> parsedRows,
+    required Map<int, StatementDuplicateMatch> duplicates,
+  }) async {
     final mapping = _mapping;
     final accountId = _accountId;
-    final rows = _dataRows;
-    if (mapping == null || accountId == null || rows == null) return;
+    if (mapping == null || accountId == null) return;
 
     setState(() => _busy = true);
     final db = ref.read(dbProvider);
     var imported = 0;
     var skippedNoDate = 0;
     var skippedNoAmount = 0;
+    var skippedDuplicates = 0;
     var skippedOther = 0;
     var categoriesCreated = 0;
 
@@ -188,8 +293,16 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
       },
     };
 
-    for (final raw in rows) {
-      final row = parseCsvRow(raw, mapping);
+    for (var i = 0; i < parsedRows.length; i++) {
+      final row = parsedRows[i];
+      if (_excludedRows.contains(i)) {
+        skippedOther++;
+        continue;
+      }
+      if (_skipDuplicates && duplicates.containsKey(i)) {
+        skippedDuplicates++;
+        continue;
+      }
       if (row.date == null) {
         skippedNoDate++;
         continue;
@@ -202,7 +315,7 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
       final type = amount.isNegative ? TxType.expense : TxType.income;
 
       int? categoryId;
-      final categoryName = row.category;
+      final categoryName = _effectiveCategoryName(row);
       if (categoryName != null) {
         final categoryIds = categoryIdsByKind[type]!;
         final key = categoryName.toLowerCase();
@@ -214,7 +327,11 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
                 ? CategoryKind.expense
                 : CategoryKind.income,
             colorValue: _presetColors[categoriesCreated % _presetColors.length],
-            iconKey: AppIcons.allKeys.first,
+            iconKey: categoryName == CategoryGuesser.investmentsCategoryName ||
+                    categoryName ==
+                        CategoryGuesser.investmentReturnsCategoryName
+                ? 'stocks'
+                : AppIcons.allKeys.first,
           );
           categoryIds[key] = categoryId;
           categoriesCreated++;
@@ -243,6 +360,7 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
         imported: imported,
         skippedNoDate: skippedNoDate,
         skippedNoAmount: skippedNoAmount,
+        skippedDuplicates: skippedDuplicates,
         skippedOther: skippedOther,
         categoriesCreated: categoriesCreated,
       );
@@ -253,9 +371,51 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
   Widget build(BuildContext context) {
     final headers = _headers;
     final summary = _summary;
+    final mapping = _mapping;
+    final parsedRows = (mapping == null || _dataRows == null)
+        ? const <CsvImportRow>[]
+        : _dataRows!.map((r) => parseCsvRow(r, mapping)).toList();
+
+    final allTxns =
+        ref.watch(allTransactionsProvider).valueOrNull ??
+        const <TransactionRow>[];
+    final duplicates = (_accountId == null || parsedRows.isEmpty)
+        ? const <int, StatementDuplicateMatch>{}
+        : findStatementDuplicates(
+            rows: parsedRows,
+            existing: allTxns,
+            accountId: _accountId!,
+          );
+
+    final accounts =
+        ref.watch(balanceAccountsProvider).valueOrNull ?? const <AccountRow>[];
+    final selectedAccount = accounts
+        .where((a) => a.id == _accountId)
+        .firstOrNull;
+    final closingRaw = _closingBalanceController.text.trim();
+    final closingMoney = closingRaw.isEmpty
+        ? null
+        : parseCsvAmount(closingRaw, decimal: _decimalSeparator);
+
+    final selectedValidRows = <CsvImportRow>[];
+    for (var i = 0; i < parsedRows.length; i++) {
+      if (_excludedRows.contains(i)) continue;
+      if (_skipDuplicates && duplicates.containsKey(i)) continue;
+      final r = parsedRows[i];
+      if (r.date == null || r.amount == null) continue;
+      selectedValidRows.add(r);
+    }
+
+    final reconciliation = (selectedAccount != null && closingMoney != null)
+        ? reconcileClosingBalance(
+            currentBalance: selectedAccount.currentBalance,
+            selectedRows: selectedValidRows,
+            statementClosingBalance: closingMoney,
+          )
+        : null;
 
     return Scaffold(
-      appBar: AppTopBar(title: const Tr('Import CSV')),
+      appBar: AppTopBar(title: const Tr('Import Bank Statement')),
       body: ListView(
         padding: const EdgeInsets.fromLTRB(20, 12, 20, 32).plusNavBar(context),
         children: [
@@ -268,6 +428,7 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
               fileName: _fileName!,
               headers: headers,
               rowCount: _dataRows!.length,
+              selectedCount: selectedValidRows.length,
               dateColumn: _dateColumn,
               noteColumn: _noteColumn,
               categoryColumn: _categoryColumn,
@@ -278,15 +439,19 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
               decimalSeparator: _decimalSeparator,
               accountId: _accountId,
               busy: _busy,
-              canImport: _mapping != null && _accountId != null,
-              previewRows: switch (_mapping) {
-                null => const <CsvImportRow>[],
-                final mapping =>
-                  _dataRows!
-                      .take(3)
-                      .map((r) => parseCsvRow(r, mapping))
-                      .toList(),
-              },
+              canImport:
+                  mapping != null &&
+                  _accountId != null &&
+                  selectedValidRows.isNotEmpty,
+              autoCategorize: _autoCategorize,
+              skipDuplicates: _skipDuplicates,
+              showAllRows: _showAllRows,
+              parsedRows: parsedRows,
+              duplicates: duplicates,
+              excludedRows: _excludedRows,
+              guessedCategoryFor: _effectiveCategoryName,
+              closingBalanceController: _closingBalanceController,
+              reconciliation: reconciliation,
               onDateColumnChanged: (v) => setState(() => _dateColumn = v),
               onNoteColumnChanged: (v) => setState(() => _noteColumn = v),
               onCategoryColumnChanged: (v) =>
@@ -310,7 +475,23 @@ class _CsvImportScreenState extends ConsumerState<CsvImportScreen> {
               onDecimalSeparatorChanged: (v) =>
                   setState(() => _decimalSeparator = v),
               onAccountChanged: (v) => setState(() => _accountId = v),
-              onImport: _import,
+              onAutoCategorizeChanged: (v) =>
+                  setState(() => _autoCategorize = v),
+              onSkipDuplicatesChanged: (v) =>
+                  setState(() => _skipDuplicates = v),
+              onShowAllRowsChanged: (v) => setState(() => _showAllRows = v),
+              onToggleRow: (index, included) => setState(() {
+                if (included) {
+                  _excludedRows.remove(index);
+                } else {
+                  _excludedRows.add(index);
+                }
+              }),
+              onClosingBalanceChanged: (_) => setState(() {}),
+              onImport: () => _import(
+                parsedRows: parsedRows,
+                duplicates: duplicates,
+              ),
               onPickDifferentFile: _pickFile,
             ),
         ],
@@ -324,6 +505,7 @@ class _ImportSummary {
     required this.imported,
     required this.skippedNoDate,
     required this.skippedNoAmount,
+    required this.skippedDuplicates,
     required this.skippedOther,
     required this.categoriesCreated,
   });
@@ -331,10 +513,12 @@ class _ImportSummary {
   final int imported;
   final int skippedNoDate;
   final int skippedNoAmount;
+  final int skippedDuplicates;
   final int skippedOther;
   final int categoriesCreated;
 
-  int get skipped => skippedNoDate + skippedNoAmount + skippedOther;
+  int get skipped =>
+      skippedNoDate + skippedNoAmount + skippedDuplicates + skippedOther;
 }
 
 class _PickFileCard extends StatelessWidget {
@@ -359,10 +543,9 @@ class _PickFileCard extends StatelessWidget {
             ),
             const SizedBox(height: 16),
             Tr(
-              'Pick a bank-exported .csv statement. Most banks\' formats '
-              '(a signed Amount column, or separate Withdrawal/Deposit '
-              "columns) are detected automatically — you'll get a chance to "
-              'check the mapping before anything is imported.',
+              'Pick a bank-exported .csv, .xlsx, or unencrypted .pdf statement. '
+              'Most banks\' formats are detected automatically — you can check '
+              'duplicates, categories, and the closing balance before importing.',
               style: theme.textTheme.bodyMedium?.copyWith(
                 color: theme.colorScheme.onSurfaceVariant,
                 height: 1.4,
@@ -372,7 +555,7 @@ class _PickFileCard extends StatelessWidget {
             FilledButton.icon(
               onPressed: busy ? null : onPick,
               icon: const AppIcon(Icons.file_open_outlined),
-              label: const Tr('Choose CSV file'),
+              label: const Tr('Choose statement file'),
             ),
           ],
         ),
@@ -386,6 +569,7 @@ class _MappingForm extends StatelessWidget {
     required this.fileName,
     required this.headers,
     required this.rowCount,
+    required this.selectedCount,
     required this.dateColumn,
     required this.noteColumn,
     required this.categoryColumn,
@@ -397,7 +581,15 @@ class _MappingForm extends StatelessWidget {
     required this.accountId,
     required this.busy,
     required this.canImport,
-    required this.previewRows,
+    required this.autoCategorize,
+    required this.skipDuplicates,
+    required this.showAllRows,
+    required this.parsedRows,
+    required this.duplicates,
+    required this.excludedRows,
+    required this.guessedCategoryFor,
+    required this.closingBalanceController,
+    required this.reconciliation,
     required this.onDateColumnChanged,
     required this.onNoteColumnChanged,
     required this.onCategoryColumnChanged,
@@ -407,6 +599,11 @@ class _MappingForm extends StatelessWidget {
     required this.onCreditColumnChanged,
     required this.onDecimalSeparatorChanged,
     required this.onAccountChanged,
+    required this.onAutoCategorizeChanged,
+    required this.onSkipDuplicatesChanged,
+    required this.onShowAllRowsChanged,
+    required this.onToggleRow,
+    required this.onClosingBalanceChanged,
     required this.onImport,
     required this.onPickDifferentFile,
   });
@@ -414,6 +611,7 @@ class _MappingForm extends StatelessWidget {
   final String fileName;
   final List<dynamic> headers;
   final int rowCount;
+  final int selectedCount;
   final int? dateColumn;
   final int? noteColumn;
   final int? categoryColumn;
@@ -425,7 +623,15 @@ class _MappingForm extends StatelessWidget {
   final int? accountId;
   final bool busy;
   final bool canImport;
-  final List<CsvImportRow> previewRows;
+  final bool autoCategorize;
+  final bool skipDuplicates;
+  final bool showAllRows;
+  final List<CsvImportRow> parsedRows;
+  final Map<int, StatementDuplicateMatch> duplicates;
+  final Set<int> excludedRows;
+  final String? Function(CsvImportRow row) guessedCategoryFor;
+  final TextEditingController closingBalanceController;
+  final BalanceReconciliation? reconciliation;
   final ValueChanged<int?> onDateColumnChanged;
   final ValueChanged<int?> onNoteColumnChanged;
   final ValueChanged<int?> onCategoryColumnChanged;
@@ -435,12 +641,18 @@ class _MappingForm extends StatelessWidget {
   final ValueChanged<int?> onCreditColumnChanged;
   final ValueChanged<CsvDecimalSeparator> onDecimalSeparatorChanged;
   final ValueChanged<int?> onAccountChanged;
+  final ValueChanged<bool> onAutoCategorizeChanged;
+  final ValueChanged<bool> onSkipDuplicatesChanged;
+  final ValueChanged<bool> onShowAllRowsChanged;
+  final void Function(int index, bool included) onToggleRow;
+  final ValueChanged<String> onClosingBalanceChanged;
   final VoidCallback onImport;
   final VoidCallback onPickDifferentFile;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
+    final cs = theme.colorScheme;
 
     return Consumer(
       builder: (context, ref, _) {
@@ -455,6 +667,10 @@ class _MappingForm extends StatelessWidget {
                       moneyInOutGoals.contains(a.id),
                 )
                 .toList();
+
+        final visibleCount = showAllRows
+            ? parsedRows.length
+            : (parsedRows.length > 20 ? 20 : parsedRows.length);
 
         return Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -484,6 +700,110 @@ class _MappingForm extends StatelessWidget {
               ],
               onChanged: busy ? null : onAccountChanged,
             ),
+            const SizedBox(height: 16),
+            AppCard(
+              margin: EdgeInsets.zero,
+              clipBehavior: Clip.antiAlias,
+              child: Column(
+                children: [
+                  SwitchListTile(
+                    value: autoCategorize,
+                    onChanged: busy ? null : onAutoCategorizeChanged,
+                    title: const Tr('Auto-categorize transactions'),
+                    subtitle: Tr(
+                      'Matches narration keywords (including SIPs & investments).',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                  const Divider(height: 1),
+                  SwitchListTile(
+                    value: skipDuplicates,
+                    onChanged: busy ? null : onSkipDuplicatesChanged,
+                    title: Text(
+                      duplicates.isEmpty
+                          ? tr('Skip likely duplicates')
+                          : tr('Skip {0} likely duplicate(s)', [
+                              duplicates.length,
+                            ]),
+                    ),
+                    subtitle: Tr(
+                      'Matches amount, date (±2 days), and UTR/narration against this account.',
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(height: 16),
+            TextField(
+              controller: closingBalanceController,
+              keyboardType: const TextInputType.numberWithOptions(
+                decimal: true,
+                signed: true,
+              ),
+              decoration: InputDecoration(
+                labelText: tr('Statement closing balance (optional check)'),
+                hintText: tr('e.g. 42,580.50'),
+              ),
+              onChanged: onClosingBalanceChanged,
+            ),
+            if (reconciliation != null) ...[
+              const SizedBox(height: 8),
+              AppCard(
+                margin: EdgeInsets.zero,
+                child: Padding(
+                  padding: const EdgeInsets.all(12),
+                  child: Row(
+                    children: [
+                      AppIcon(
+                        reconciliation!.isReconciled
+                            ? Icons.verified_outlined
+                            : Icons.balance_outlined,
+                        color: reconciliation!.isReconciled
+                            ? const Color(0xFF16A34A)
+                            : cs.error,
+                        size: 20,
+                      ),
+                      const SizedBox(width: 10),
+                      Expanded(
+                        child: Text(
+                          reconciliation!.isReconciled
+                              ? tr(
+                                  'Reconciled! Projected balance matches {0}.',
+                                  [
+                                    MoneyFormat.symbol(
+                                      reconciliation!.projectedBalance,
+                                    ),
+                                  ],
+                                )
+                              : tr(
+                                  'Projected: {0} · Difference: {1}',
+                                  [
+                                    MoneyFormat.symbol(
+                                      reconciliation!.projectedBalance,
+                                    ),
+                                    MoneyFormat.symbol(
+                                      reconciliation!.difference,
+                                    ),
+                                  ],
+                                ),
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            fontWeight: FontWeight.w600,
+                            color: reconciliation!.isReconciled
+                                ? const Color(0xFF16A34A)
+                                : cs.error,
+                          ),
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ],
             const SizedBox(height: 20),
             Tr('Columns', style: theme.textTheme.labelLarge),
             const SizedBox(height: 8),
@@ -515,7 +835,7 @@ class _MappingForm extends StatelessWidget {
               "Matched against your existing categories by name — anything "
               "that doesn't match is created automatically.",
               style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
+                color: cs.onSurfaceVariant,
               ),
             ),
             const SizedBox(height: 16),
@@ -580,19 +900,45 @@ class _MappingForm extends StatelessWidget {
               'Picked from the file. Check the preview below: if an amount '
               'looks 100 times too big, switch this.',
               style: theme.textTheme.bodySmall?.copyWith(
-                color: theme.colorScheme.onSurfaceVariant,
+                color: cs.onSurfaceVariant,
               ),
             ),
-            if (previewRows.isNotEmpty) ...[
+            if (parsedRows.isNotEmpty) ...[
               const SizedBox(height: 20),
-              Tr('Preview', style: theme.textTheme.labelLarge),
+              Row(
+                children: [
+                  Expanded(
+                    child: Text(
+                      tr('Preview ({0} selected)', [selectedCount]),
+                      style: theme.textTheme.labelLarge,
+                    ),
+                  ),
+                  if (parsedRows.length > 20)
+                    TextButton(
+                      onPressed: () => onShowAllRowsChanged(!showAllRows),
+                      child: Text(
+                        showAllRows
+                            ? tr('Show first 20')
+                            : tr('Show all ({0})', [parsedRows.length]),
+                      ),
+                    ),
+                ],
+              ),
               const SizedBox(height: 8),
               AppCard(
                 child: Column(
                   children: [
-                    for (var i = 0; i < previewRows.length; i++) ...[
+                    for (var i = 0; i < visibleCount; i++) ...[
                       if (i > 0) const Divider(height: 1),
-                      _PreviewRow(row: previewRows[i]),
+                      _PreviewRow(
+                        row: parsedRows[i],
+                        categoryLabel: guessedCategoryFor(parsedRows[i]),
+                        duplicate: duplicates[i],
+                        included:
+                            !excludedRows.contains(i) &&
+                            !(skipDuplicates && duplicates.containsKey(i)),
+                        onToggle: busy ? null : (v) => onToggleRow(i, v),
+                      ),
                     ],
                   ],
                 ),
@@ -607,7 +953,7 @@ class _MappingForm extends StatelessWidget {
                       width: 20,
                       child: CircularProgressIndicator(strokeWidth: 2),
                     )
-                  : Text(tr('Import {0} rows', [rowCount])),
+                  : Text(tr('Import {0} rows', [selectedCount])),
             ),
           ],
         );
@@ -647,31 +993,53 @@ class _ColumnDropdown extends StatelessWidget {
 }
 
 class _PreviewRow extends StatelessWidget {
-  const _PreviewRow({required this.row});
+  const _PreviewRow({
+    required this.row,
+    required this.included,
+    this.categoryLabel,
+    this.duplicate,
+    this.onToggle,
+  });
 
   final CsvImportRow row;
+  final bool included;
+  final String? categoryLabel;
+  final StatementDuplicateMatch? duplicate;
+  final ValueChanged<bool>? onToggle;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final ok = row.date != null && row.amount != null;
     final subtitle = [
-      if (row.note != null) row.note!,
-      if (row.category != null) '#${row.category}',
+      ?row.note,
+      if (categoryLabel != null) '#$categoryLabel',
+      if (duplicate != null) 'Duplicate? (${duplicate!.reason})',
     ].join(' · ');
     return AppListTile(
       dense: true,
-      leading: AppIcon(
-        ok ? Icons.check_circle_outline : Icons.error_outline,
-        color: ok ? theme.colorScheme.primary : theme.colorScheme.error,
-        size: 20,
+      leading: Checkbox(
+        value: included && ok,
+        onChanged: (!ok || onToggle == null)
+            ? null
+            : (v) => onToggle!(v ?? false),
       ),
       title: Text(
         row.date == null
             ? tr('Unrecognised date')
             : row.date!.toIso8601String().split('T').first,
+        style: TextStyle(
+          decoration: (!included && ok) ? TextDecoration.lineThrough : null,
+        ),
       ),
-      subtitle: subtitle.isEmpty ? null : Text(subtitle),
+      subtitle: subtitle.isEmpty
+          ? null
+          : Text(
+              subtitle,
+              style: duplicate != null
+                  ? TextStyle(color: theme.colorScheme.tertiary)
+                  : null,
+            ),
       trailing: Text(
         row.amount == null ? '—' : MoneyFormat.symbol(row.amount!),
         style: TextStyle(
@@ -721,8 +1089,7 @@ class _SummaryCard extends StatelessWidget {
               Text(
                 tr(
                   '{0} new categor'
-                  '{1} created from '
-                  "the file's category column.",
+                  '{1} created automatically.',
                   [
                     summary.categoriesCreated,
                     summary.categoriesCreated == 1 ? 'y' : 'ies',
@@ -738,9 +1105,10 @@ class _SummaryCard extends StatelessWidget {
               Text(
                 '${[
                   summary.skipped == 1 ? tr('1 row skipped') : tr('{0} rows skipped', [summary.skipped]),
+                  if (summary.skippedDuplicates > 0) tr('{0} duplicate(s)', [summary.skippedDuplicates]),
                   if (summary.skippedNoDate > 0) tr('{0} with no readable date', [summary.skippedNoDate]),
                   if (summary.skippedNoAmount > 0) tr('{0} with no readable amount', [summary.skippedNoAmount]),
-                  if (summary.skippedOther > 0) tr('{0} rejected', [summary.skippedOther]),
+                  if (summary.skippedOther > 0) tr('{0} excluded/rejected', [summary.skippedOther]),
                 ].join(' — ')}.',
                 style: theme.textTheme.bodyMedium?.copyWith(
                   color: theme.colorScheme.onSurfaceVariant,

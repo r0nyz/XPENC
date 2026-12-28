@@ -17,6 +17,8 @@ import '../../data/providers.dart';
 import '../../data/tables.dart';
 import '../settings/settings_common.dart';
 import 'capture_service.dart';
+import 'merchant_alias_store.dart';
+import 'notification_capture.dart';
 import 'parser/bank_message.dart';
 import 'parser/bank_templates.dart';
 import 'parser/message_parser.dart';
@@ -471,6 +473,10 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
             settingsSectionLabel(context, tr('Messages · last 30 days')),
             _messagesCard(context, muted),
           ],
+          settingsSectionLabel(context, tr('Payment notifications (no SMS needed)')),
+          _NotificationAccessCard(muted: muted),
+          settingsSectionLabel(context, tr('Custom merchant aliases')),
+          _MerchantAliasesCard(muted: muted),
           const SizedBox(height: 16),
           _Footer(muted: muted),
         ],
@@ -1141,6 +1147,242 @@ class _AddSenderDialogState extends State<_AddSenderDialog> {
           child: const Tr('Cancel'),
         ),
         FilledButton(onPressed: _save, child: const Tr('Add')),
+      ],
+    );
+  }
+}
+
+class _NotificationAccessCard extends StatefulWidget {
+  const _NotificationAccessCard({required this.muted});
+
+  final TextStyle? muted;
+
+  @override
+  State<_NotificationAccessCard> createState() =>
+      _NotificationAccessCardState();
+}
+
+class _NotificationAccessCardState extends State<_NotificationAccessCard> {
+  bool? _enabled;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refresh());
+  }
+
+  Future<void> _refresh() async {
+    final enabled = await NotificationCapture.isEnabled();
+    if (mounted) setState(() => _enabled = enabled);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final on = _enabled == true;
+    return AppCard(
+      child: Padding(
+        padding: const EdgeInsets.all(16),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            Row(
+              children: [
+                AppIcon(
+                  on
+                      ? Icons.notifications_active_outlined
+                      : Icons.notifications_outlined,
+                  color: on ? AppColors.income : cs.onSurfaceVariant,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Text(
+                    on
+                        ? tr('Notification access is ON')
+                        : tr('Read UPI & bank push notifications'),
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w700,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              tr(
+                'Play-safe alternative to READ_SMS. Captures GPay, PhonePe, '
+                'Paytm, BHIM, CRED, Amazon Pay, and major bank notifications '
+                'on-device only.',
+              ),
+              style: widget.muted,
+            ),
+            const SizedBox(height: 12),
+            Row(
+              children: [
+                Expanded(
+                  child: OutlinedButton.icon(
+                    onPressed: () async {
+                      await NotificationCapture.openSettings();
+                      await Future<void>.delayed(
+                        const Duration(milliseconds: 500),
+                      );
+                      await _refresh();
+                    },
+                    icon: const AppIcon(Icons.settings_outlined, size: 18),
+                    label: Text(
+                      on ? tr('Manage access') : tr('Open Notification access'),
+                    ),
+                  ),
+                ),
+                const SizedBox(width: 8),
+                IconButton(
+                  tooltip: tr('Refresh status'),
+                  onPressed: _refresh,
+                  icon: const AppIcon(Icons.refresh_rounded),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+}
+
+class _MerchantAliasesCard extends ConsumerWidget {
+  const _MerchantAliasesCard({required this.muted});
+
+  final TextStyle? muted;
+
+  Future<void> _addAlias(BuildContext context, WidgetRef ref) async {
+    final result = await showDialog<(String, String)>(
+      context: context,
+      builder: (_) => const _AddAliasDialog(),
+    );
+    if (result == null) return;
+    await MerchantAliasStore.upsert(result.$1, result.$2);
+    ref.invalidate(merchantAliasesProvider);
+  }
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) {
+    final aliases =
+        ref.watch(merchantAliasesProvider).valueOrNull ??
+        const <String, String>{};
+    final entries = aliases.entries.toList()
+      ..sort((a, b) => a.key.toLowerCase().compareTo(b.key.toLowerCase()));
+
+    return AppCard(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          if (entries.isEmpty)
+            Padding(
+              padding: const EdgeInsets.fromLTRB(16, 16, 16, 4),
+              child: Text(
+                tr(
+                  'Rename messy UPI VPAs or merchant text (e.g. "PAYTMQR1234" '
+                  '→ "Corner Chai"). Built-in aliases already cover Swiggy, '
+                  'Zomato, Groww, Zerodha, and more.',
+                ),
+                style: muted,
+              ),
+            ),
+          for (var i = 0; i < entries.length; i++) ...[
+            if (i > 0) const Divider(height: 1, indent: 16),
+            AppListTile(
+              contentPadding: const EdgeInsets.symmetric(horizontal: 16),
+              title: Text(entries[i].value),
+              subtitle: Text(entries[i].key, style: muted),
+              trailing: IconButton(
+                tooltip: tr('Remove alias'),
+                icon: const AppIcon(Icons.delete_outline_rounded, size: 20),
+                onPressed: () async {
+                  await MerchantAliasStore.remove(entries[i].key);
+                  ref.invalidate(merchantAliasesProvider);
+                },
+              ),
+            ),
+          ],
+          Padding(
+            padding: const EdgeInsets.all(12),
+            child: OutlinedButton.icon(
+              onPressed: () => _addAlias(context, ref),
+              icon: const AppIcon(Icons.add_rounded, size: 18),
+              label: const Tr('Add merchant alias'),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+}
+
+class _AddAliasDialog extends StatefulWidget {
+  const _AddAliasDialog();
+
+  @override
+  State<_AddAliasDialog> createState() => _AddAliasDialogState();
+}
+
+class _AddAliasDialogState extends State<_AddAliasDialog> {
+  final _pattern = TextEditingController();
+  final _name = TextEditingController();
+  String? _error;
+
+  @override
+  void dispose() {
+    _pattern.dispose();
+    _name.dispose();
+    super.dispose();
+  }
+
+  void _save() {
+    final p = _pattern.text.trim();
+    final n = _name.text.trim();
+    if (p.isEmpty || n.isEmpty) {
+      setState(() => _error = tr('Enter both text to match and a clean name'));
+      return;
+    }
+    Navigator.pop(context, (p, n));
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AlertDialog(
+      title: const Tr('Add merchant alias'),
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          TextField(
+            controller: _pattern,
+            autofocus: true,
+            decoration: InputDecoration(
+              labelText: tr('Text in SMS / VPA'),
+              hintText: 'PAYTMQR1234',
+              errorText: _error,
+            ),
+          ),
+          const SizedBox(height: 12),
+          TextField(
+            controller: _name,
+            textCapitalization: TextCapitalization.words,
+            decoration: InputDecoration(
+              labelText: tr('Clean merchant name'),
+              hintText: 'Corner Chai',
+            ),
+            onSubmitted: (_) => _save(),
+          ),
+        ],
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Tr('Cancel'),
+        ),
+        FilledButton(onPressed: _save, child: const Tr('Save')),
       ],
     );
   }

@@ -2,6 +2,7 @@ import 'dart:async';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:go_router/go_router.dart';
 import 'package:intl/intl.dart';
 
 import '../../core/connector/ai/ai_snapshot.dart';
@@ -21,6 +22,7 @@ import '../add_transaction/date_time_combine.dart';
 import '../add_transaction/when_sheet.dart';
 import '../connector/ai_suggestion_card.dart';
 import 'parser/message_date.dart';
+import 'smart_capture_analyzers.dart';
 
 /// Warning tint for the "possible duplicate" banner. Amber is neither money-in
 /// nor money-out — it's a caution, so it deliberately sits outside the semantic
@@ -94,6 +96,13 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
           ),
         ),
         data: (all) {
+          final accounts =
+              ref.watch(balanceAccountsProvider).valueOrNull ??
+              const <AccountRow>[];
+          final txns =
+              ref.watch(allTransactionsProvider).valueOrNull ??
+              const <TransactionRow>[];
+
           final needsReview = all
               .where((p) =>
                   p.status == PendingStatus.pending ||
@@ -103,14 +112,84 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
               .where((p) => p.status == PendingStatus.autoFilled)
               .toList();
 
+          final transferPairs = SelfTransferPairer.findPairs(needsReview);
+          final latestSmsBalances = <int, ({Money balance, DateTime at})>{};
+          for (final p in all) {
+            final accId = p.matchedAccountId;
+            final bal = p.parsedBalance;
+            if (accId == null || bal == null) continue;
+            final prev = latestSmsBalances[accId];
+            if (prev == null || p.receivedAt.isAfter(prev.at)) {
+              latestSmsBalances[accId] = (balance: bal, at: p.receivedAt);
+            }
+          }
+          final driftAlerts = BalanceDriftChecker.check(
+            accounts: accounts,
+            latestSmsBalances: latestSmsBalances,
+          );
+          final refundLinks = RefundLinker.findLinks(txns).where((link) {
+            final refundTx = txns
+                .where((t) => t.id == link.refundTransactionId)
+                .firstOrNull;
+            return refundTx != null &&
+                link.originalCategoryId != null &&
+                refundTx.categoryId != link.originalCategoryId;
+          }).toList();
+          final subscriptionCandidates =
+              SubscriptionDetector.detectFromTransactions(txns).take(3).toList();
+
+          final hasSmartCards =
+              transferPairs.isNotEmpty ||
+              driftAlerts.isNotEmpty ||
+              refundLinks.isNotEmpty ||
+              subscriptionCandidates.isNotEmpty;
+
           if (suggestions.isEmpty &&
               needsReview.isEmpty &&
-              autoFilled.isEmpty) {
+              autoFilled.isEmpty &&
+              !hasSmartCards) {
             return const _EmptyInbox();
           }
 
           return CustomScrollView(
             slivers: [
+              if (driftAlerts.isNotEmpty) ...[
+                _sectionHeader(theme, tr('Balance drift detected')),
+                SliverList.builder(
+                  itemCount: driftAlerts.length,
+                  itemBuilder: (context, i) =>
+                      _BalanceDriftCard(alert: driftAlerts[i]),
+                ),
+              ],
+              if (transferPairs.isNotEmpty) ...[
+                _sectionHeader(theme, tr('Possible self-transfers / CC bills')),
+                SliverList.builder(
+                  itemCount: transferPairs.length,
+                  itemBuilder: (context, i) => _TransferPairCard(
+                    pair: transferPairs[i],
+                    accounts: accounts,
+                  ),
+                ),
+              ],
+              if (refundLinks.isNotEmpty) ...[
+                _sectionHeader(theme, tr('Refunds to match')),
+                SliverList.builder(
+                  itemCount: refundLinks.length,
+                  itemBuilder: (context, i) => _RefundLinkCard(
+                    link: refundLinks[i],
+                    txns: txns,
+                  ),
+                ),
+              ],
+              if (subscriptionCandidates.isNotEmpty) ...[
+                _sectionHeader(theme, tr('Detected recurring debits')),
+                SliverList.builder(
+                  itemCount: subscriptionCandidates.length,
+                  itemBuilder: (context, i) => _SubscriptionCandidateCard(
+                    candidate: subscriptionCandidates[i],
+                  ),
+                ),
+              ],
               if (suggestions.isNotEmpty) ...[
                 _sectionHeader(theme, tr('Suggested by AI')),
                 SliverList.builder(
@@ -1185,4 +1264,320 @@ Widget _iconCircle(String iconKey, int colorValue, {double size = 44}) {
     ),
     child: KeyIcon(iconKey, color: Colors.white, size: size * 0.5),
   );
+}
+
+class _BalanceDriftCard extends StatelessWidget {
+  const _BalanceDriftCard({required this.alert});
+
+  final BalanceDriftAlert alert;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      child: AppCard(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              const AppIcon(
+                Icons.balance_outlined,
+                color: _amber,
+              ),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      alert.accountName,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      tr(
+                        'SMS: {0} · XPENC: {1} (diff {2})',
+                        [
+                          MoneyFormat.symbol(alert.smsBalance),
+                          MoneyFormat.symbol(alert.ledgerBalance),
+                          MoneyFormat.symbol(alert.drift),
+                        ],
+                      ),
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _TransferPairCard extends ConsumerStatefulWidget {
+  const _TransferPairCard({required this.pair, required this.accounts});
+
+  final TransferPairSuggestion pair;
+  final List<AccountRow> accounts;
+
+  @override
+  ConsumerState<_TransferPairCard> createState() => _TransferPairCardState();
+}
+
+class _TransferPairCardState extends ConsumerState<_TransferPairCard> {
+  bool _busy = false;
+
+  Future<void> _merge() async {
+    if (_busy) return;
+    setState(() => _busy = true);
+    try {
+      final db = ref.read(dbProvider);
+      final debit = await db.pendingById(widget.pair.debitPendingId);
+      await db.addTransaction(
+        type: TxType.transfer,
+        amount: widget.pair.amount,
+        accountId: widget.pair.fromAccountId,
+        toAccountId: widget.pair.toAccountId,
+        date: debit?.receivedAt ?? DateTime.now(),
+        note: widget.pair.isCreditCardBill
+            ? 'Credit card bill payment'
+            : 'Self-transfer',
+      );
+      await db.setPendingStatus(
+        widget.pair.debitPendingId,
+        PendingStatus.approved,
+      );
+      await db.setPendingStatus(
+        widget.pair.creditPendingId,
+        PendingStatus.approved,
+      );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(tr('Merged as Transfer'))),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final fromName =
+        widget.accounts
+            .where((a) => a.id == widget.pair.fromAccountId)
+            .firstOrNull
+            ?.name ??
+        tr('Account');
+    final toName =
+        widget.accounts
+            .where((a) => a.id == widget.pair.toAccountId)
+            .firstOrNull
+            ?.name ??
+        tr('Account');
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      child: AppCard(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              AppIcon(Icons.swap_horiz_rounded, color: cs.primary),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '$fromName → $toName · ${MoneyFormat.symbol(widget.pair.amount)}',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      widget.pair.reason,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.tonal(
+                onPressed: _busy ? null : _merge,
+                child: const Tr('Merge'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _RefundLinkCard extends ConsumerStatefulWidget {
+  const _RefundLinkCard({required this.link, required this.txns});
+
+  final RefundLinkSuggestion link;
+  final List<TransactionRow> txns;
+
+  @override
+  ConsumerState<_RefundLinkCard> createState() => _RefundLinkCardState();
+}
+
+class _RefundLinkCardState extends ConsumerState<_RefundLinkCard> {
+  bool _busy = false;
+
+  Future<void> _matchCategory() async {
+    if (_busy) return;
+    final refundTx = widget.txns
+        .where((t) => t.id == widget.link.refundTransactionId)
+        .firstOrNull;
+    if (refundTx == null || widget.link.originalCategoryId == null) return;
+    setState(() => _busy = true);
+    try {
+      await ref
+          .read(dbProvider)
+          .updateTransaction(
+            id: refundTx.id,
+            type: refundTx.type,
+            amount: refundTx.amount,
+            accountId: refundTx.accountId,
+            toAccountId: refundTx.toAccountId,
+            categoryId: widget.link.originalCategoryId,
+            personId: refundTx.personId,
+            date: refundTx.date,
+            note: refundTx.note,
+            payee: refundTx.payee,
+            imagePath: refundTx.imagePath,
+            foreignCurrencyCode: refundTx.foreignCurrencyCode,
+            foreignAmount: refundTx.foreignAmount,
+            customIcon: refundTx.customIcon,
+            isNct: refundTx.isNct,
+          );
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(tr('Matched refund to original category'))),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final refundTx = widget.txns
+        .where((t) => t.id == widget.link.refundTransactionId)
+        .firstOrNull;
+    final label = refundTx == null
+        ? tr('Refund detected')
+        : '${refundTx.payee ?? tr('Refund')} · ${MoneyFormat.symbol(refundTx.amount)}';
+
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      child: AppCard(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              AppIcon(Icons.replay_rounded, color: AppColors.income),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      label,
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      widget.link.reason,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.tonal(
+                onPressed: _busy ? null : _matchCategory,
+                child: const Tr('Match'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _SubscriptionCandidateCard extends StatelessWidget {
+  const _SubscriptionCandidateCard({required this.candidate});
+
+  final SubscriptionCandidate candidate;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      child: AppCard(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Row(
+            children: [
+              AppIcon(Icons.autorenew_rounded, color: cs.primary),
+              const SizedBox(width: 12),
+              Expanded(
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Text(
+                      '${candidate.merchant} · ${MoneyFormat.symbol(candidate.amount)}',
+                      style: theme.textTheme.titleSmall?.copyWith(
+                        fontWeight: FontWeight.w600,
+                      ),
+                    ),
+                    const SizedBox(height: 2),
+                    Text(
+                      candidate.reason,
+                      style: theme.textTheme.bodySmall?.copyWith(
+                        color: cs.onSurfaceVariant,
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+              const SizedBox(width: 8),
+              TextButton(
+                onPressed: () => context.push('/more/auto'),
+                child: const Tr('Auto'),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
