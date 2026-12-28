@@ -346,10 +346,7 @@ class CategoryGuesser {
   ];
 
   static String _searchText(ParsedMessage parsed, String? rawBody) {
-    final parts = <String>[
-      if (parsed.merchant != null) parsed.merchant!,
-      if (rawBody != null) rawBody,
-    ];
+    final parts = <String>[?parsed.merchant, ?rawBody];
     return parts.join(' ').toLowerCase();
   }
 
