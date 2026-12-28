@@ -132,6 +132,10 @@ class MainActivity : FlutterFragmentActivity() {
             .attach(flutterEngine.dartExecutor.binaryMessenger)
         SmsChannel(applicationContext)
             .attach(flutterEngine.dartExecutor.binaryMessenger)
+        NotificationCaptureBridge.attach(
+            applicationContext,
+            flutterEngine.dartExecutor.binaryMessenger,
+        )
         try {
             Class.forName("com.yash.xpenc.SmsIncomingBridge")
                 .getMethod(
