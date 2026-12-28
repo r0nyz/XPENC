@@ -21,6 +21,7 @@ import 'parser/bank_message.dart';
 import 'parser/bank_templates.dart';
 import 'parser/message_parser.dart';
 import 'sms_inbox.dart';
+import 'sms_quick_popup.dart';
 
 /// Settings → Advanced Features → Auto money tracking (BETA).
 ///
@@ -269,10 +270,61 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
   }
 
   bool _autoSettingUp = false;
+  bool _checkingBalances = false;
+
+  Future<void> _crossCheckBalances() async {
+    if (_checkingBalances) return;
+    if (!_granted && !await _askForSms()) return;
+    if (!mounted) return;
+    final db = ref.read(dbProvider);
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _checkingBalances = true);
+    try {
+      final mismatches = await ref
+          .read(autoSmsServiceProvider)
+          .crossCheckBalancesFromSms();
+      if (!mounted) return;
+      if (mismatches.isEmpty) {
+        messenger
+          ..hideCurrentSnackBar()
+          ..showSnackBar(
+            SnackBar(
+              content: Text(
+                tr('All bank account balances match your latest SMS.'),
+              ),
+            ),
+          );
+        return;
+      }
+      final updated = await showBalanceCrossCheckBatchDialog(
+        context,
+        db: db,
+        mismatches: mismatches,
+      );
+      if (!mounted || updated == 0) return;
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            content: Text(
+              plural(
+                updated,
+                '1 account balance updated',
+                '{0} account balances updated',
+              ),
+            ),
+          ),
+        );
+    } finally {
+      if (mounted) setState(() => _checkingBalances = false);
+    }
+  }
 
   Future<void> _runAutoSetup() async {
     if (_autoSettingUp) return;
     if (!_granted && !await _askForSms()) return;
+    if (!mounted) return;
+    final db = ref.read(dbProvider);
     setState(() => _autoSettingUp = true);
     try {
       final result = await ref.read(autoSmsServiceProvider).runAutoSetup();
@@ -284,7 +336,7 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
         return;
       }
       final router = GoRouter.maybeOf(context);
-      await showAppDialog<void>(
+      final action = await showAppDialog<String>(
         context: context,
         builder: (ctx) => AlertDialog(
           title: const Tr('90-day auto-setup complete'),
@@ -299,14 +351,10 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
               if (result.accountsCreated > 0)
                 plural(
                   result.accountsCreated,
-                  '1 account created automatically',
-                  '{0} accounts created automatically',
-                ),
-              if (result.balancesSynced > 0)
-                plural(
-                  result.balancesSynced,
-                  '1 account balance synced from SMS',
-                  '{0} account balances synced from SMS',
+                  '1 account created (update its real balance once in Accounts, '
+                  'or cross-check from SMS)',
+                  '{0} accounts created (update their real balance once in '
+                  'Accounts, or cross-check from SMS)',
                 ),
               plural(
                 result.autoPosted,
@@ -319,25 +367,46 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
                   '1 transaction waiting in Review Inbox',
                   '{0} transactions waiting in Review Inbox',
                 ),
+              if (result.balanceMismatches.isNotEmpty)
+                plural(
+                  result.balanceMismatches.length,
+                  '1 account balance differs from bank SMS — review before updating',
+                  '{0} account balances differ from bank SMS — review before updating',
+                ),
               if (result.scanned == 0) tr('No bank SMS found in the last 90 days.'),
             ].join('\n\n'),
           ),
           actions: [
+            if (result.balanceMismatches.isNotEmpty)
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, 'crosscheck'),
+                child: const Tr('Cross-check balances'),
+              ),
             if (result.needsReview > 0 && router != null)
               TextButton(
-                onPressed: () {
-                  Navigator.pop(ctx);
-                  router.push('/inbox');
-                },
+                onPressed: () => Navigator.pop(ctx, 'inbox'),
                 child: const Tr('Open Review Inbox'),
               ),
             FilledButton(
-              onPressed: () => Navigator.pop(ctx),
+              style: FilledButton.styleFrom(
+                minimumSize: const Size(0, 44),
+              ),
+              onPressed: () => Navigator.pop(ctx, 'done'),
               child: const Tr('Done'),
             ),
           ],
         ),
       );
+      if (!mounted) return;
+      if (action == 'crosscheck') {
+        await showBalanceCrossCheckBatchDialog(
+          context,
+          db: db,
+          mismatches: result.balanceMismatches,
+        );
+      } else if (action == 'inbox' && router != null) {
+        router.push('/inbox');
+      }
     } finally {
       if (mounted) setState(() => _autoSettingUp = false);
     }
@@ -505,9 +574,10 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
             const SizedBox(height: 6),
             Text(
               tr(
-                'Automatically find your banks, create accounts with latest '
-                'balances, categorize past transactions, and set up Personal '
-                '& Work profiles. 100% on-device.',
+                'Automatically find your banks, create accounts, categorize '
+                'past transactions, and set up Personal & Work profiles. Set '
+                'your real balance once in Accounts — XPENC cross-checks it '
+                'whenever a bank SMS includes a balance.',
               ),
               style: muted,
             ),
@@ -525,6 +595,22 @@ class _SmsTrackingScreenState extends ConsumerState<SmsTrackingScreen>
                 _autoSettingUp
                     ? tr('Setting up from SMS…')
                     : tr('Run 90-day auto-setup'),
+              ),
+            ),
+            const SizedBox(height: 8),
+            OutlinedButton.icon(
+              onPressed: _checkingBalances ? null : _crossCheckBalances,
+              icon: _checkingBalances
+                  ? const SizedBox(
+                      width: 16,
+                      height: 16,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    )
+                  : const AppIcon(Icons.balance_outlined),
+              label: Text(
+                _checkingBalances
+                    ? tr('Checking balances…')
+                    : tr('Cross-check balances from SMS'),
               ),
             ),
           ],
