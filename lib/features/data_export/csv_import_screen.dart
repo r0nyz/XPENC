@@ -1012,7 +1012,7 @@ class _PreviewRow extends StatelessWidget {
     final theme = Theme.of(context);
     final ok = row.date != null && row.amount != null;
     final subtitle = [
-      if (row.note != null) row.note!,
+      ?row.note,
       if (categoryLabel != null) '#$categoryLabel',
       if (duplicate != null) 'Duplicate? (${duplicate!.reason})',
     ].join(' · ');

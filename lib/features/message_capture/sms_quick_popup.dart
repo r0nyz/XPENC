@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 import 'package:intl/intl.dart';
@@ -14,6 +16,7 @@ import '../../data/modes_db.dart';
 import '../../data/providers.dart';
 import '../../data/tables.dart';
 import 'merchant_alias.dart';
+import 'merchant_alias_store.dart';
 import 'parser/bank_message.dart';
 import 'parser/category_guesser.dart';
 import 'parser/investment_detector.dart';
@@ -130,10 +133,23 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
         (_p.parsedMerchant?.trim().isNotEmpty == true
             ? _p.parsedMerchant!.trim()
             : 'Investment');
+    unawaited(_applyCustomAlias());
     if (_categoryId == null) {
       _prefillCategory();
     } else {
       _checkIfRemembered();
+    }
+  }
+
+  Future<void> _applyCustomAlias() async {
+    final raw = _p.parsedMerchant;
+    if (raw == null || raw.trim().isEmpty) return;
+    final aliases = await MerchantAliasStore.load();
+    if (!mounted || aliases.isEmpty) return;
+    final cleaned = MerchantAlias.clean(raw, customAliases: aliases);
+    final defaultCleaned = MerchantAlias.clean(raw);
+    if (cleaned != defaultCleaned && _payeeController.text == defaultCleaned) {
+      setState(() => _payeeController.text = cleaned);
     }
   }
 
