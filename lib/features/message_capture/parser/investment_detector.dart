@@ -1,3 +1,4 @@
+import '../../../data/tables.dart';
 import 'bank_message.dart';
 
 /// Broad asset class detected from a bank SMS or statement line.

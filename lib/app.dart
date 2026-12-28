@@ -459,12 +459,10 @@ class _XpencAppState extends ConsumerState<XpencApp>
   }
 
   void _startLiveSmsListener() {
-    if (_liveNotificationSub == null) {
-      _liveNotificationSub = NotificationCapture.stream.listen(
-        (msg) => unawaited(_handleIncomingSms(msg)),
-        onError: (Object _) {},
-      );
-    }
+    _liveNotificationSub ??= NotificationCapture.stream.listen(
+      (msg) => unawaited(_handleIncomingSms(msg)),
+      onError: (Object _) {},
+    );
     if (_liveSmsSub != null || !PlatformFeatures.smsCapture) return;
     _liveSmsSub = LiveSmsBridge.incoming().listen(
       (msg) => unawaited(_handleIncomingSms(msg)),
