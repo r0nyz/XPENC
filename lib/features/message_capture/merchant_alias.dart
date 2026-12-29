@@ -42,7 +42,7 @@ class MerchantAlias {
 
   static final _vpaDomainRe = RegExp(r'@[a-z0-9.\-_]+$', caseSensitive: false);
   static final _qrNoiseRe = RegExp(
-    r'^(?:upi|imps|neft|rtgs|pos|paytmqr|bharatpe|q\d+)[/\-\s*]+',
+    r'^(?:upi|imps|neft|rtgs|pos|paytmqr|bharatpe|q\d+)[/\-\s*]+(?:(?:p2[ma]|\d+)[/\-\s*]+)*',
     caseSensitive: false,
   );
   static final _citySuffixRe = RegExp(

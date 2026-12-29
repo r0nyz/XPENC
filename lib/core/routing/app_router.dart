@@ -50,6 +50,7 @@ import '../../features/message_capture/sms_tracking_screen.dart';
 import '../../features/message_capture/ocr_feedback/ocr_correction_capture_screen.dart';
 import '../../features/message_capture/ocr_feedback/ocr_correction_screen.dart';
 import '../../features/message_capture/review_inbox_screen.dart';
+import '../../features/message_capture/uncategorized_screen.dart';
 import '../../features/more/more_screen.dart';
 import '../../features/onboarding/welcome/welcome_flow.dart';
 import '../../features/payees/payee_detail_screen.dart';
@@ -856,6 +857,13 @@ final appRouter = GoRouter(
       builder: (_, state) => ReviewInboxScreen(
         autoAccept: state.uri.queryParameters['accept'],
       ),
+    ),
+
+    // Grouped uncategorized transactions hub for bulk merchant cleanup.
+    GoRoute(
+      path: '/uncategorized',
+      parentNavigatorKey: _rootKey,
+      builder: (_, _) => const UncategorizedScreen(),
     ),
 
     // Search everything — held ➕ or a quick action (GitHub #209).

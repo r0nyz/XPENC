@@ -21,6 +21,7 @@ import 'parser/bank_message.dart';
 import 'parser/category_guesser.dart';
 import 'parser/investment_detector.dart';
 import 'smart_capture_analyzers.dart';
+import 'uncategorized_service.dart';
 
 /// Opens the quick transaction popup for a newly arrived (or queued) bank SMS
 /// styled to match XPENC's original Review Inbox sheet (`_ApproveSheet`),
@@ -445,15 +446,39 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
         holdingSynced = await _syncHoldingIfRequested(db, _p.parsedAmount!);
       }
 
+      RetroCategorizeResult retro = const RetroCategorizeResult();
+      if (_remember && payee != null) {
+        final kind = _isOut ? CategoryKind.expense : CategoryKind.income;
+        retro = await UncategorizedService.retroCategorizeForMerchant(
+          db,
+          merchant: payee,
+          categoryId: categoryId,
+          kind: kind,
+          excludeTransactionId: txId,
+          excludePendingIds: {_p.id},
+        );
+      }
+
       if (!mounted) return;
       navigator.pop(true);
+      final baseText = holdingSynced
+          ? tr('Saved to {0} & Investments', [_profile])
+          : tr('Saved to {0}', [_profile]);
       messenger.showSnackBar(
         SnackBar(
+          persist: snackBarWithActionPersists,
           content: Text(
-            holdingSynced
-                ? tr('Saved to {0} & Investments', [_profile])
-                : tr('Saved to {0}', [_profile]),
+            retro.isEmpty
+                ? baseText
+                : '$baseText · ${tr('+{0} matching updated', [retro.totalAffected])}',
           ),
+          action: retro.isEmpty
+              ? null
+              : SnackBarAction(
+                  label: tr('Undo'),
+                  onPressed: () =>
+                      UncategorizedService.undoRetroCategorize(db, retro),
+                ),
         ),
       );
     } catch (e) {
