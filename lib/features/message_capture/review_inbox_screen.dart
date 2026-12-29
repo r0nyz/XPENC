@@ -21,8 +21,10 @@ import '../../core/widgets/nav_bar_inset.dart';
 import '../add_transaction/date_time_combine.dart';
 import '../add_transaction/when_sheet.dart';
 import '../connector/ai_suggestion_card.dart';
+import 'merchant_alias_store.dart';
 import 'parser/message_date.dart';
 import 'smart_capture_analyzers.dart';
+import 'uncategorized_service.dart';
 
 /// Warning tint for the "possible duplicate" banner. Amber is neither money-in
 /// nor money-out — it's a caution, so it deliberately sits outside the semantic
@@ -48,6 +50,8 @@ class ReviewInboxScreen extends ConsumerStatefulWidget {
 }
 
 class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
+  bool _bulkBusy = false;
+
   @override
   void initState() {
     super.initState();
@@ -60,6 +64,184 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
   Future<void> _refresh() async {
     await AiBridge.sync();
     if (mounted) ref.invalidate(aiSuggestionsProvider);
+  }
+
+  Future<int?> _pickFallbackAccount(List<AccountRow> accounts) {
+    final spendable = accounts
+        .where((a) => !a.isArchived && a.type != AccountType.goal)
+        .toList();
+    if (spendable.isEmpty) return Future.value(null);
+    return showAppSheet<int>(
+      context: context,
+      showDragHandle: true,
+      useRootNavigator: true,
+      builder: (ctx) => SafeArea(
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(16, 4, 16, 16),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 0, 8, 8),
+                child: Text(
+                  tr('Default account for unmatched SMS'),
+                  style: Theme.of(ctx).textTheme.titleMedium?.copyWith(
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              Padding(
+                padding: const EdgeInsets.fromLTRB(8, 0, 8, 12),
+                child: Text(
+                  tr(
+                    'Some pending messages do not match an account yet. Pick '
+                    'where to post them:',
+                  ),
+                  style: Theme.of(ctx).textTheme.bodySmall?.copyWith(
+                    color: Theme.of(ctx).colorScheme.onSurfaceVariant,
+                  ),
+                ),
+              ),
+              Flexible(
+                child: ListView.builder(
+                  shrinkWrap: true,
+                  itemCount: spendable.length,
+                  itemBuilder: (_, i) {
+                    final acc = spendable[i];
+                    return ListTile(
+                      leading: _iconCircle(
+                        acc.iconKey,
+                        acc.colorValue,
+                        size: 36,
+                      ),
+                      title: Text(acc.name),
+                      onTap: () => Navigator.of(ctx).pop(acc.id),
+                    );
+                  },
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _approveMatched(
+    List<PendingTxnRow> pendingOnly,
+    List<AccountRow> accounts,
+  ) async {
+    if (_bulkBusy || pendingOnly.isEmpty) return;
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _bulkBusy = true);
+    try {
+      final db = ref.read(dbProvider);
+      final result = await UncategorizedService.bulkApproveMatched(
+        db,
+        pendingOnly,
+      );
+      if (!mounted) return;
+      final skipped =
+          result.skippedNoAccount +
+          result.skippedNoCategory +
+          result.skippedOther;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            result.approved == 0
+                ? tr('No matched messages ready to approve')
+                : skipped > 0
+                ? tr('Approved {0} matched ({1} left for review)', [
+                    result.approved,
+                    skipped,
+                  ])
+                : tr('Approved {0} matched messages', [result.approved]),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _bulkBusy = false);
+    }
+  }
+
+  Future<void> _moveUnknownToUncategorized(
+    List<PendingTxnRow> pendingOnly,
+    List<AccountRow> accounts,
+  ) async {
+    if (_bulkBusy || pendingOnly.isEmpty) return;
+    int? fallbackAccountId;
+    final hasUnmatchedAccount = pendingOnly.any(
+      (p) => p.matchedAccountId == null,
+    );
+    if (hasUnmatchedAccount) {
+      fallbackAccountId = await _pickFallbackAccount(accounts);
+      if (fallbackAccountId == null || !mounted) return;
+    }
+
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _bulkBusy = true);
+    try {
+      final db = ref.read(dbProvider);
+      final result = await UncategorizedService.bulkMoveToUncategorized(
+        db,
+        pendingOnly,
+        fallbackAccountId: fallbackAccountId,
+      );
+      if (!mounted) return;
+      final skipped = result.skippedNoAccount + result.skippedOther;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            result.approved == 0
+                ? tr('No messages could be moved')
+                : skipped > 0
+                ? tr('Moved {0} to ledger ({1} skipped)', [
+                    result.approved,
+                    skipped,
+                  ])
+                : tr('Moved {0} messages to ledger', [result.approved]),
+          ),
+          action: result.approved == 0
+              ? null
+              : SnackBarAction(
+                  label: tr('Open'),
+                  onPressed: () => context.push('/uncategorized'),
+                ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _bulkBusy = false);
+    }
+  }
+
+  Future<void> _dismissDuplicates(List<PendingTxnRow> dupOnly) async {
+    if (_bulkBusy || dupOnly.isEmpty) return;
+    final messenger = ScaffoldMessenger.of(context);
+    setState(() => _bulkBusy = true);
+    try {
+      final db = ref.read(dbProvider);
+      final dismissedIds = await UncategorizedService.dismissAllDuplicates(
+        db,
+        dupOnly,
+      );
+      if (!mounted || dismissedIds.isEmpty) return;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(tr('Dismissed {0} duplicates', [dismissedIds.length])),
+          action: SnackBarAction(
+            label: tr('Undo'),
+            onPressed: () async {
+              for (final id in dismissedIds) {
+                await db.setPendingStatus(id, PendingStatus.duplicate);
+              }
+            },
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _bulkBusy = false);
+    }
   }
 
   // The "Scan messages" action lived here until 1.1.0. With SMS capture
@@ -102,12 +284,55 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
           final txns =
               ref.watch(allTransactionsProvider).valueOrNull ??
               const <TransactionRow>[];
+          final expenseCats =
+              ref.watch(categoriesProvider(CategoryKind.expense)).valueOrNull ??
+              const <CategoryRow>[];
+          final incomeCats =
+              ref.watch(categoriesProvider(CategoryKind.income)).valueOrNull ??
+              const <CategoryRow>[];
+          final allCats = [...expenseCats, ...incomeCats];
+          final rules =
+              ref.watch(merchantRulesProvider).valueOrNull ??
+              const <MerchantRuleRow>[];
+          final aliases =
+              ref.watch(merchantAliasesProvider).valueOrNull ??
+              const <String, String>{};
+
+          final uncatIds = UncategorizedService.uncategorizedCategoryIds(
+            allCats,
+          );
+          final uncatCount = txns
+              .where(
+                (t) =>
+                    (t.type == TxType.expense || t.type == TxType.income) &&
+                    (t.categoryId == null || uncatIds.contains(t.categoryId)),
+              )
+              .length;
 
           final needsReview = all
               .where((p) =>
                   p.status == PendingStatus.pending ||
                   p.status == PendingStatus.duplicate)
               .toList();
+          final pendingOnly = needsReview
+              .where((p) => p.status == PendingStatus.pending)
+              .toList();
+          final dupOnly = needsReview
+              .where((p) => p.status == PendingStatus.duplicate)
+              .toList();
+          final matchedCount = pendingOnly
+              .where(
+                (p) =>
+                    p.matchedAccountId != null &&
+                    UncategorizedService.resolveMatchedCategoryId(
+                          pending: p,
+                          allCats: allCats,
+                          rules: rules,
+                          customAliases: aliases,
+                        ) !=
+                        null,
+              )
+              .length;
           final autoFilled = all
               .where((p) => p.status == PendingStatus.autoFilled)
               .toList();
@@ -139,6 +364,7 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
               SubscriptionDetector.detectFromTransactions(txns).take(3).toList();
 
           final hasSmartCards =
+              uncatCount > 0 ||
               transferPairs.isNotEmpty ||
               driftAlerts.isNotEmpty ||
               refundLinks.isNotEmpty ||
@@ -153,6 +379,12 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
 
           return CustomScrollView(
             slivers: [
+              if (uncatCount > 0) ...[
+                _sectionHeader(theme, tr('Uncategorized hub')),
+                SliverToBoxAdapter(
+                  child: _UncategorizedHubCard(count: uncatCount),
+                ),
+              ],
               if (driftAlerts.isNotEmpty) ...[
                 _sectionHeader(theme, tr('Balance drift detected')),
                 SliverList.builder(
@@ -203,6 +435,20 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
               ],
               if (needsReview.isNotEmpty) ...[
                 _sectionHeader(theme, 'Needs review'),
+                if (pendingOnly.isNotEmpty || dupOnly.isNotEmpty)
+                  SliverToBoxAdapter(
+                    child: _BulkActionsCard(
+                      busy: _bulkBusy,
+                      pendingCount: pendingOnly.length,
+                      matchedCount: matchedCount,
+                      duplicateCount: dupOnly.length,
+                      onApproveMatched: () =>
+                          _approveMatched(pendingOnly, accounts),
+                      onMoveToUncategorized: () =>
+                          _moveUnknownToUncategorized(pendingOnly, accounts),
+                      onDismissDuplicates: () => _dismissDuplicates(dupOnly),
+                    ),
+                  ),
                 SliverList.builder(
                   itemCount: needsReview.length,
                   itemBuilder: (context, i) =>
@@ -231,7 +477,8 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
                   ),
                 ),
               ),
-            const NavBarInsetSliver(),],
+              const NavBarInsetSliver(),
+            ],
           );
         },
       ),
@@ -790,10 +1037,11 @@ class _ApproveSheetState extends ConsumerState<_ApproveSheet> {
       return;
     }
 
+    final db = ref.read(dbProvider);
+    final int txId;
     try {
-      final db = ref.read(dbProvider);
       final modeId = await db.activeModeId();
-      final txId = await db.approvePending(
+      txId = await db.approvePending(
         _p.id,
         categoryId: categoryId,
         accountId: accountId,
@@ -813,8 +1061,36 @@ class _ApproveSheetState extends ConsumerState<_ApproveSheet> {
       return;
     }
 
+    RetroCategorizeResult retro = const RetroCategorizeResult();
+    if (_remember && _merchant != null) {
+      final kind = _isOut ? CategoryKind.expense : CategoryKind.income;
+      retro = await UncategorizedService.retroCategorizeForMerchant(
+        db,
+        merchant: _merchant!,
+        categoryId: categoryId,
+        kind: kind,
+        excludeTransactionId: txId,
+        excludePendingIds: {_p.id},
+      );
+    }
+
     navigator.pop();
-    messenger.showSnackBar(const SnackBar(content: Text('Added')));
+    messenger.showSnackBar(
+      SnackBar(
+        content: Text(
+          retro.isEmpty
+              ? 'Added'
+              : tr('Added (+{0} matching updated)', [retro.totalAffected]),
+        ),
+        action: retro.isEmpty
+            ? null
+            : SnackBarAction(
+                label: tr('Undo'),
+                onPressed: () =>
+                    UncategorizedService.undoRetroCategorize(db, retro),
+              ),
+      ),
+    );
   }
 
   @override
@@ -1266,15 +1542,204 @@ Widget _iconCircle(String iconKey, int colorValue, {double size = 44}) {
   );
 }
 
-class _BalanceDriftCard extends StatelessWidget {
-  const _BalanceDriftCard({required this.alert});
+class _UncategorizedHubCard extends StatelessWidget {
+  const _UncategorizedHubCard({required this.count});
 
-  final BalanceDriftAlert alert;
+  final int count;
 
   @override
   Widget build(BuildContext context) {
     final theme = Theme.of(context);
     final cs = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
+      child: AppCard(
+        clipBehavior: Clip.antiAlias,
+        child: InkWell(
+          onTap: () => context.push('/uncategorized'),
+          child: Padding(
+            padding: const EdgeInsets.all(14),
+            child: Row(
+              children: [
+                AppIcon(Icons.folder_open_rounded, color: cs.primary),
+                const SizedBox(width: 12),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        count == 1
+                            ? tr('1 uncategorized transaction')
+                            : tr('{0} uncategorized transactions', [count]),
+                        style: theme.textTheme.titleSmall?.copyWith(
+                          fontWeight: FontWeight.w600,
+                        ),
+                      ),
+                      const SizedBox(height: 2),
+                      Text(
+                        tr('Grouped by merchant — categorize once to update all'),
+                        style: theme.textTheme.bodySmall?.copyWith(
+                          color: cs.onSurfaceVariant,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+                const SizedBox(width: 8),
+                const AppIcon(Icons.chevron_right_rounded),
+              ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BulkActionsCard extends StatelessWidget {
+  const _BulkActionsCard({
+    required this.busy,
+    required this.pendingCount,
+    required this.matchedCount,
+    required this.duplicateCount,
+    required this.onApproveMatched,
+    required this.onMoveToUncategorized,
+    required this.onDismissDuplicates,
+  });
+
+  final bool busy;
+  final int pendingCount;
+  final int matchedCount;
+  final int duplicateCount;
+  final VoidCallback onApproveMatched;
+  final VoidCallback onMoveToUncategorized;
+  final VoidCallback onDismissDuplicates;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+      child: AppCard(
+        child: Padding(
+          padding: const EdgeInsets.all(14),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                children: [
+                  AppIcon(Icons.done_all_rounded, color: cs.primary, size: 18),
+                  const SizedBox(width: 8),
+                  Text(
+                    tr('Quick cleanup'),
+                    style: theme.textTheme.titleSmall?.copyWith(
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  if (busy) ...[
+                    const SizedBox(width: 10),
+                    const SizedBox(
+                      width: 14,
+                      height: 14,
+                      child: CircularProgressIndicator(strokeWidth: 2),
+                    ),
+                  ],
+                ],
+              ),
+              const SizedBox(height: 10),
+              Wrap(
+                spacing: 8,
+                runSpacing: 8,
+                children: [
+                  if (matchedCount > 0)
+                    FilledButton.tonalIcon(
+                      onPressed: busy ? null : onApproveMatched,
+                      icon: const AppIcon(Icons.check_rounded, size: 18),
+                      label: Text(tr('Approve matched ({0})', [matchedCount])),
+                    ),
+                  if (pendingCount > 0)
+                    OutlinedButton.icon(
+                      onPressed: busy ? null : onMoveToUncategorized,
+                      icon: const AppIcon(
+                        Icons.drive_file_move_outlined,
+                        size: 18,
+                      ),
+                      label: Text(
+                        tr('Move to Uncategorized ({0})', [pendingCount]),
+                      ),
+                    ),
+                  if (duplicateCount > 0)
+                    OutlinedButton.icon(
+                      onPressed: busy ? null : onDismissDuplicates,
+                      icon: const AppIcon(Icons.layers_clear_outlined, size: 18),
+                      label: Text(
+                        tr('Dismiss duplicates ({0})', [duplicateCount]),
+                      ),
+                    ),
+                ],
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+class _BalanceDriftCard extends ConsumerStatefulWidget {
+  const _BalanceDriftCard({required this.alert});
+
+  final BalanceDriftAlert alert;
+
+  @override
+  ConsumerState<_BalanceDriftCard> createState() => _BalanceDriftCardState();
+}
+
+class _BalanceDriftCardState extends ConsumerState<_BalanceDriftCard> {
+  bool _syncing = false;
+
+  Future<void> _syncToSms() async {
+    if (_syncing) return;
+    final accounts = ref.read(balanceAccountsProvider).valueOrNull ?? const [];
+    final acc = accounts
+        .where((a) => a.id == widget.alert.accountId)
+        .firstOrNull;
+    if (acc == null) return;
+
+    final oldOpening = acc.openingBalance;
+    final newOpening = oldOpening + widget.alert.drift;
+    final messenger = ScaffoldMessenger.of(context);
+    final db = ref.read(dbProvider);
+
+    setState(() => _syncing = true);
+    try {
+      await db.setAccountOpeningBalance(acc.id, newOpening);
+      if (!mounted) return;
+      messenger.showSnackBar(
+        SnackBar(
+          content: Text(
+            tr('Synced {0} to {1}', [
+              acc.name,
+              MoneyFormat.symbol(widget.alert.smsBalance),
+            ]),
+          ),
+          action: SnackBarAction(
+            label: tr('Undo'),
+            onPressed: () => db.setAccountOpeningBalance(acc.id, oldOpening),
+          ),
+        ),
+      );
+    } finally {
+      if (mounted) setState(() => _syncing = false);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final cs = theme.colorScheme;
+    final alert = widget.alert;
     return Padding(
       padding: const EdgeInsets.fromLTRB(16, 4, 16, 4),
       child: AppCard(
@@ -1313,6 +1778,17 @@ class _BalanceDriftCard extends StatelessWidget {
                     ),
                   ],
                 ),
+              ),
+              const SizedBox(width: 8),
+              FilledButton.tonal(
+                onPressed: _syncing ? null : _syncToSms,
+                child: _syncing
+                    ? const SizedBox(
+                        width: 16,
+                        height: 16,
+                        child: CircularProgressIndicator(strokeWidth: 2),
+                      )
+                    : const Tr('Sync'),
               ),
             ],
           ),

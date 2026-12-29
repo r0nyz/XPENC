@@ -523,11 +523,6 @@ List<_Section> _sections(WidgetRef ref) {
         also: ['/more/tags'],
         module: 'setup',
       ),
-      _Destination(
-        Icons.auto_awesome_outlined,
-        tr("What's new"),
-        '/more/whats-new',
-      ),
       _Destination(Icons.menu_book_outlined, tr('Guide'), '/more/guide'),
     ]),
   ];
@@ -558,11 +553,6 @@ const _settings = _Destination(
   Icons.settings_outlined,
   'Settings',
   '/more/settings',
-);
-const _about = _Destination(
-  Icons.info_outline_rounded,
-  'About ${AppInfo.name}',
-  '/more/about',
 );
 
 /// Whether the page at [context] should offer a back arrow: not on a PC or
@@ -595,9 +585,7 @@ bool _onDestination(BuildContext context) {
 
 /// Whether [location] is one of the sidebar's own pages.
 bool isDesktopDestination(String location) =>
-    location == _settings.route ||
-    location == _about.route ||
-    _sectionsRoutes.contains(location);
+    location == _settings.route || _sectionsRoutes.contains(location);
 
 /// Every destination's route, whatever the app mode — enough to tell a
 /// sidebar page from one pushed on top of it.
@@ -617,7 +605,6 @@ final _sectionsRoutes = <String>{
   '/more/export',
   '/more/categories',
   '/more/tags',
-  '/more/whats-new',
   '/more/guide',
   '/more/calculations',
 };
@@ -711,7 +698,6 @@ class _NavList extends ConsumerWidget {
     final current = _currentOf([
       for (final s in sections) ...s.items,
       _settings,
-      _about,
     ], location);
 
     Widget item(_Destination d) => _SidebarItem(
@@ -754,7 +740,7 @@ class _NavList extends ConsumerWidget {
         divider,
         Padding(
           padding: const EdgeInsets.all(12),
-          child: Column(children: [item(_settings), item(_about)]),
+          child: Column(children: [item(_settings)]),
         ),
       ],
     );

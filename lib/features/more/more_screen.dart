@@ -1,7 +1,6 @@
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
-import '../../core/branding/app_info.dart';
 import '../../core/routing/app_shell.dart' show bottomNavShownIdsProvider;
 import '../../core/money.dart';
 import '../../core/theme/app_colors.dart';
@@ -10,9 +9,11 @@ import '../../core/widgets/app_surfaces.dart';
 import '../../core/widgets/beta_badge.dart';
 import '../../data/mode_providers.dart';
 import '../../data/providers.dart';
-import '../../data/tables.dart' show AppMode, MoreScreenViewMode;
+import '../../data/tables.dart'
+    show AppMode, CategoryKind, MoreScreenViewMode, TxType;
 import '../investments/investment_sheets.dart' show holdingsProvider;
 import '../investments/investments_math.dart';
+import '../message_capture/uncategorized_service.dart';
 import '../modes/mode_modules.dart';
 import '../modes/mode_widgets.dart';
 import '../transactions/recently_deleted_screen.dart';
@@ -48,6 +49,30 @@ class MoreScreen extends ConsumerWidget {
 
     final deletedCount =
         ref.watch(recentlyDeletedProvider).valueOrNull?.length ?? 0;
+
+    final allTxns = ref.watch(allTransactionsProvider).valueOrNull ?? const [];
+    final expCats =
+        ref.watch(categoriesProvider(CategoryKind.expense)).valueOrNull ??
+        const [];
+    final incCats =
+        ref.watch(categoriesProvider(CategoryKind.income)).valueOrNull ??
+        const [];
+    final uncatIds = UncategorizedService.uncategorizedCategoryIds([
+      ...expCats,
+      ...incCats,
+    ]);
+    final uncatCount = allTxns
+        .where(
+          (t) =>
+              (t.type == TxType.expense || t.type == TxType.income) &&
+              (t.categoryId == null || uncatIds.contains(t.categoryId)),
+        )
+        .length;
+    final uncatSubtitle = uncatCount == 0
+        ? tr('Group & categorize unknown entries')
+        : uncatCount == 1
+        ? tr('1 uncategorized entry')
+        : tr('{0} uncategorized entries', [uncatCount]);
 
     final rules = ref.watch(recurringRulesProvider).valueOrNull ?? const [];
     final activeRuleCount = rules.where((r) => r.isActive).length;
@@ -91,6 +116,15 @@ class MoreScreen extends ConsumerWidget {
           subtitle: tr('Every transaction, searchable and filterable'),
           module: 'transactions',
           navId: 'transactions',
+        ),
+        _Item(
+          Icons.folder_open_outlined,
+          tr('Uncategorized'),
+          route: '/uncategorized',
+          subtitle: uncatSubtitle,
+          subtitleColor: uncatCount > 0
+              ? cs.primary
+              : cs.onSurfaceVariant,
         ),
         _Item(
           Icons.people_alt_outlined,
@@ -245,22 +279,10 @@ class MoreScreen extends ConsumerWidget {
           subtitle: tr('Currency · theme · notifications'),
         ),
         _Item(
-          Icons.auto_awesome_outlined,
-          tr("What's new"),
-          route: '/more/whats-new',
-          subtitle: tr('See what shipped in {0}', [AppInfo.version]),
-        ),
-        _Item(
           Icons.menu_book_outlined,
           tr('Guide'),
           route: '/more/guide',
           subtitle: tr('Every feature explained, plus Basic/Moderate/Expert'),
-        ),
-        _Item(
-          Icons.info_outline_rounded,
-          'About ${AppInfo.name}',
-          route: '/more/about',
-          subtitle: tr('Version {0} · Yash Patil', [AppInfo.version]),
         ),
       ]),
     ];
