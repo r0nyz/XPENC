@@ -466,6 +466,7 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
           : tr('Saved to {0}', [_profile]);
       messenger.showSnackBar(
         SnackBar(
+          persist: snackBarWithActionPersists,
           content: Text(
             retro.isEmpty
                 ? baseText

@@ -498,6 +498,7 @@ class _GroupCategorySheetState extends ConsumerState<_GroupCategorySheet> {
           : tr('Categorized {0} entries as {1}', [totalTx, catName]);
       messenger.showSnackBar(
         SnackBar(
+          persist: snackBarWithActionPersists,
           content: Text(msg),
           action: combined.isEmpty
               ? null

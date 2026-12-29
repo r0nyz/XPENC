@@ -192,6 +192,7 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
       final skipped = result.skippedNoAccount + result.skippedOther;
       messenger.showSnackBar(
         SnackBar(
+          persist: snackBarWithActionPersists,
           content: Text(
             result.approved == 0
                 ? tr('No messages could be moved')
@@ -228,6 +229,7 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
       if (!mounted || dismissedIds.isEmpty) return;
       messenger.showSnackBar(
         SnackBar(
+          persist: snackBarWithActionPersists,
           content: Text(tr('Dismissed {0} duplicates', [dismissedIds.length])),
           action: SnackBarAction(
             label: tr('Undo'),
@@ -1077,6 +1079,7 @@ class _ApproveSheetState extends ConsumerState<_ApproveSheet> {
     navigator.pop();
     messenger.showSnackBar(
       SnackBar(
+        persist: snackBarWithActionPersists,
         content: Text(
           retro.isEmpty
               ? 'Added'
@@ -1718,6 +1721,7 @@ class _BalanceDriftCardState extends ConsumerState<_BalanceDriftCard> {
       if (!mounted) return;
       messenger.showSnackBar(
         SnackBar(
+          persist: snackBarWithActionPersists,
           content: Text(
             tr('Synced {0} to {1}', [
               acc.name,
