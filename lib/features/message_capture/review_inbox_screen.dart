@@ -129,9 +129,12 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
   }
 
   Future<void> _approveMatched(
-    List<PendingTxnRow> pendingOnly,
-    List<AccountRow> accounts,
-  ) async {
+    List<PendingTxnRow> pendingOnly, {
+    required List<CategoryRow> allCats,
+    required List<MerchantRuleRow> rules,
+    required Map<String, String> aliases,
+    required Set<int> validAccountIds,
+  }) async {
     if (_bulkBusy || pendingOnly.isEmpty) return;
     final messenger = ScaffoldMessenger.of(context);
     setState(() => _bulkBusy = true);
@@ -140,26 +143,46 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
       final result = await UncategorizedService.bulkApproveMatched(
         db,
         pendingOnly,
+        categories: allCats,
+        rules: rules,
+        customAliases: aliases,
+        validAccountIds: validAccountIds,
       );
       if (!mounted) return;
       final skipped =
           result.skippedNoAccount +
           result.skippedNoCategory +
           result.skippedOther;
-      messenger.showSnackBar(
-        SnackBar(
-          content: Text(
-            result.approved == 0
-                ? tr('No matched messages ready to approve')
-                : skipped > 0
-                ? tr('Approved {0} matched ({1} left for review)', [
-                    result.approved,
-                    skipped,
-                  ])
-                : tr('Approved {0} matched messages', [result.approved]),
+      final msg = result.approved == 0
+          ? (result.firstError != null
+                ? tr('Could not approve: {0}', [result.firstError!])
+                : tr('No matched messages ready to approve'))
+          : skipped > 0
+          ? tr('Approved {0} matched ({1} left for review)', [
+              result.approved,
+              skipped,
+            ])
+          : tr('Approved {0} matched messages', [result.approved]);
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            persist: false,
+            duration: const Duration(seconds: 4),
+            content: Text(msg),
           ),
-        ),
-      );
+        );
+    } on Object catch (e) {
+      if (!mounted) return;
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            persist: false,
+            duration: const Duration(seconds: 5),
+            content: Text(tr('Could not approve: {0}', [e.toString()])),
+          ),
+        );
     } finally {
       if (mounted) setState(() => _bulkBusy = false);
     }
@@ -167,12 +190,18 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
 
   Future<void> _moveUnknownToUncategorized(
     List<PendingTxnRow> pendingOnly,
-    List<AccountRow> accounts,
-  ) async {
+    List<AccountRow> accounts, {
+    required List<CategoryRow> allCats,
+    required List<MerchantRuleRow> rules,
+    required Map<String, String> aliases,
+    required Set<int> validAccountIds,
+  }) async {
     if (_bulkBusy || pendingOnly.isEmpty) return;
     int? fallbackAccountId;
     final hasUnmatchedAccount = pendingOnly.any(
-      (p) => p.matchedAccountId == null,
+      (p) =>
+          p.matchedAccountId == null ||
+          !validAccountIds.contains(p.matchedAccountId),
     );
     if (hasUnmatchedAccount) {
       fallbackAccountId = await _pickFallbackAccount(accounts);
@@ -187,30 +216,49 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
         db,
         pendingOnly,
         fallbackAccountId: fallbackAccountId,
+        categories: allCats,
+        rules: rules,
+        customAliases: aliases,
+        validAccountIds: validAccountIds,
       );
       if (!mounted) return;
       final skipped = result.skippedNoAccount + result.skippedOther;
-      messenger.showSnackBar(
-        SnackBar(
-          persist: snackBarWithActionPersists,
-          content: Text(
-            result.approved == 0
-                ? tr('No messages could be moved')
-                : skipped > 0
-                ? tr('Moved {0} to ledger ({1} skipped)', [
-                    result.approved,
-                    skipped,
-                  ])
-                : tr('Moved {0} messages to ledger', [result.approved]),
+      final msg = result.approved == 0
+          ? (result.firstError != null
+                ? tr('Could not move: {0}', [result.firstError!])
+                : tr('No messages could be moved'))
+          : skipped > 0
+          ? tr('Moved {0} to ledger ({1} skipped)', [
+              result.approved,
+              skipped,
+            ])
+          : tr('Moved {0} messages to ledger', [result.approved]);
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            persist: false,
+            duration: const Duration(seconds: 4),
+            content: Text(msg),
+            action: result.approved == 0
+                ? null
+                : SnackBarAction(
+                    label: tr('Open'),
+                    onPressed: () => context.push('/uncategorized'),
+                  ),
           ),
-          action: result.approved == 0
-              ? null
-              : SnackBarAction(
-                  label: tr('Open'),
-                  onPressed: () => context.push('/uncategorized'),
-                ),
-        ),
-      );
+        );
+    } on Object catch (e) {
+      if (!mounted) return;
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            persist: false,
+            duration: const Duration(seconds: 5),
+            content: Text(tr('Could not move: {0}', [e.toString()])),
+          ),
+        );
     } finally {
       if (mounted) setState(() => _bulkBusy = false);
     }
@@ -227,20 +275,34 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
         dupOnly,
       );
       if (!mounted || dismissedIds.isEmpty) return;
-      messenger.showSnackBar(
-        SnackBar(
-          persist: snackBarWithActionPersists,
-          content: Text(tr('Dismissed {0} duplicates', [dismissedIds.length])),
-          action: SnackBarAction(
-            label: tr('Undo'),
-            onPressed: () async {
-              for (final id in dismissedIds) {
-                await db.setPendingStatus(id, PendingStatus.duplicate);
-              }
-            },
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            persist: false,
+            duration: const Duration(seconds: 4),
+            content: Text(tr('Dismissed {0} duplicates', [dismissedIds.length])),
+            action: SnackBarAction(
+              label: tr('Undo'),
+              onPressed: () async {
+                for (final id in dismissedIds) {
+                  await db.setPendingStatus(id, PendingStatus.duplicate);
+                }
+              },
+            ),
           ),
-        ),
-      );
+        );
+    } on Object catch (e) {
+      if (!mounted) return;
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            persist: false,
+            duration: const Duration(seconds: 5),
+            content: Text(tr('Could not dismiss: {0}', [e.toString()])),
+          ),
+        );
     } finally {
       if (mounted) setState(() => _bulkBusy = false);
     }
@@ -322,10 +384,19 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
           final dupOnly = needsReview
               .where((p) => p.status == PendingStatus.duplicate)
               .toList();
+          final allLiveAccounts = ref.watch(accountMapProvider).values;
+          final validAccountIds = <int>{
+            for (final a in allLiveAccounts)
+              if (!a.isArchived &&
+                  a.type != AccountType.goal &&
+                  a.type != AccountType.loan)
+                a.id,
+          };
           final matchedCount = pendingOnly
               .where(
                 (p) =>
                     p.matchedAccountId != null &&
+                    validAccountIds.contains(p.matchedAccountId) &&
                     UncategorizedService.resolveMatchedCategoryId(
                           pending: p,
                           allCats: allCats,
@@ -444,10 +515,21 @@ class _ReviewInboxScreenState extends ConsumerState<ReviewInboxScreen> {
                       pendingCount: pendingOnly.length,
                       matchedCount: matchedCount,
                       duplicateCount: dupOnly.length,
-                      onApproveMatched: () =>
-                          _approveMatched(pendingOnly, accounts),
-                      onMoveToUncategorized: () =>
-                          _moveUnknownToUncategorized(pendingOnly, accounts),
+                      onApproveMatched: () => _approveMatched(
+                        pendingOnly,
+                        allCats: allCats,
+                        rules: rules,
+                        aliases: aliases,
+                        validAccountIds: validAccountIds,
+                      ),
+                      onMoveToUncategorized: () => _moveUnknownToUncategorized(
+                        pendingOnly,
+                        accounts,
+                        allCats: allCats,
+                        rules: rules,
+                        aliases: aliases,
+                        validAccountIds: validAccountIds,
+                      ),
                       onDismissDuplicates: () => _dismissDuplicates(dupOnly),
                     ),
                   ),
@@ -580,17 +662,20 @@ class PendingCard extends ConsumerWidget {
     final messenger = ScaffoldMessenger.of(context);
     final db = ref.read(dbProvider);
     db.setPendingStatus(pending.id, PendingStatus.dismissed);
-    messenger.showSnackBar(
-      SnackBar(
-        content: const Text('Dismissed'),
-        action: SnackBarAction(
-          label: 'Undo',
-          onPressed: () =>
-              db.setPendingStatus(pending.id, PendingStatus.pending),
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          persist: false,
+          duration: const Duration(seconds: 4),
+          content: const Text('Dismissed'),
+          action: SnackBarAction(
+            label: 'Undo',
+            onPressed: () =>
+                db.setPendingStatus(pending.id, PendingStatus.pending),
+          ),
         ),
-        persist: snackBarWithActionPersists,
-      ),
-    );
+      );
   }
 
   void _notDuplicate(WidgetRef ref) {
@@ -1065,35 +1150,42 @@ class _ApproveSheetState extends ConsumerState<_ApproveSheet> {
 
     RetroCategorizeResult retro = const RetroCategorizeResult();
     if (_remember && _merchant != null) {
-      final kind = _isOut ? CategoryKind.expense : CategoryKind.income;
-      retro = await UncategorizedService.retroCategorizeForMerchant(
-        db,
-        merchant: _merchant!,
-        categoryId: categoryId,
-        kind: kind,
-        excludeTransactionId: txId,
-        excludePendingIds: {_p.id},
-      );
+      try {
+        final kind = _isOut ? CategoryKind.expense : CategoryKind.income;
+        retro = await UncategorizedService.retroCategorizeForMerchant(
+          db,
+          merchant: _merchant!,
+          categoryId: categoryId,
+          kind: kind,
+          excludeTransactionId: txId,
+          excludePendingIds: {_p.id},
+        );
+      } on Object {
+        // Keep the primary transaction approval successful even if retro fails.
+      }
     }
 
     navigator.pop();
-    messenger.showSnackBar(
-      SnackBar(
-        persist: snackBarWithActionPersists,
-        content: Text(
-          retro.isEmpty
-              ? 'Added'
-              : tr('Added (+{0} matching updated)', [retro.totalAffected]),
+    messenger
+      ..hideCurrentSnackBar()
+      ..showSnackBar(
+        SnackBar(
+          persist: false,
+          duration: Duration(seconds: retro.isEmpty ? 3 : 4),
+          content: Text(
+            retro.isEmpty
+                ? 'Added'
+                : tr('Added (+{0} matching updated)', [retro.totalAffected]),
+          ),
+          action: retro.isEmpty
+              ? null
+              : SnackBarAction(
+                  label: tr('Undo'),
+                  onPressed: () =>
+                      UncategorizedService.undoRetroCategorize(db, retro),
+                ),
         ),
-        action: retro.isEmpty
-            ? null
-            : SnackBarAction(
-                label: tr('Undo'),
-                onPressed: () =>
-                    UncategorizedService.undoRetroCategorize(db, retro),
-              ),
-      ),
-    );
+      );
   }
 
   @override
@@ -1719,21 +1811,24 @@ class _BalanceDriftCardState extends ConsumerState<_BalanceDriftCard> {
     try {
       await db.setAccountOpeningBalance(acc.id, newOpening);
       if (!mounted) return;
-      messenger.showSnackBar(
-        SnackBar(
-          persist: snackBarWithActionPersists,
-          content: Text(
-            tr('Synced {0} to {1}', [
-              acc.name,
-              MoneyFormat.symbol(widget.alert.smsBalance),
-            ]),
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            persist: false,
+            duration: const Duration(seconds: 4),
+            content: Text(
+              tr('Synced {0} to {1}', [
+                acc.name,
+                MoneyFormat.symbol(widget.alert.smsBalance),
+              ]),
+            ),
+            action: SnackBarAction(
+              label: tr('Undo'),
+              onPressed: () => db.setAccountOpeningBalance(acc.id, oldOpening),
+            ),
           ),
-          action: SnackBarAction(
-            label: tr('Undo'),
-            onPressed: () => db.setAccountOpeningBalance(acc.id, oldOpening),
-          ),
-        ),
-      );
+        );
     } finally {
       if (mounted) setState(() => _syncing = false);
     }
