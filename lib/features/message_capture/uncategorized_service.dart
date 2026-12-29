@@ -93,12 +93,14 @@ class BulkApproveResult {
     this.skippedNoAccount = 0,
     this.skippedNoCategory = 0,
     this.skippedOther = 0,
+    this.firstError,
   });
 
   final int approved;
   final int skippedNoAccount;
   final int skippedNoCategory;
   final int skippedOther;
+  final String? firstError;
 }
 
 /// Manages `Uncategorized` buckets, bulk Review Inbox approval, duplicate
@@ -537,71 +539,109 @@ class UncategorizedService {
 
   /// Bulk-approves every `PendingStatus.pending` card that has an account and
   /// a confidently matched category (learned rule or `CategoryGuesser`).
+  ///
+  /// Runs inside a single SQLite transaction so Drift only emits once at the
+  /// end instead of triggering hundreds of full UI rebuilds mid-loop.
   static Future<BulkApproveResult> bulkApproveMatched(
     AppDatabase db,
     List<PendingTxnRow> pending, {
     int? fallbackAccountId,
+    List<CategoryRow>? categories,
+    List<MerchantRuleRow>? rules,
+    Map<String, String>? customAliases,
+    Set<int>? validAccountIds,
   }) async {
-    final aliases = await MerchantAliasStore.load();
-    final expenseCats = await db.watchCategories(CategoryKind.expense).first;
-    final incomeCats = await db.watchCategories(CategoryKind.income).first;
-    final allCats = [...expenseCats, ...incomeCats];
-    final rules = await db.watchMerchantRules().first;
+    final aliases = customAliases ?? await MerchantAliasStore.load();
+    final allCats =
+        categories ??
+        [
+          ...await db.watchCategories(CategoryKind.expense).first,
+          ...await db.watchCategories(CategoryKind.income).first,
+        ];
+    final loadedRules = rules ?? await db.watchMerchantRules().first;
     final modeId = await db.activeModeId();
 
     var approved = 0;
     var skippedNoAccount = 0;
     var skippedNoCategory = 0;
     var skippedOther = 0;
+    String? firstError;
 
-    for (final p in pending) {
-      if (p.status != PendingStatus.pending) continue;
-      final accountId = p.matchedAccountId ?? fallbackAccountId;
-      if (accountId == null) {
-        skippedNoAccount++;
-        continue;
-      }
-      final catId = resolveMatchedCategoryId(
-        pending: p,
-        allCats: allCats,
-        rules: rules,
-        customAliases: aliases,
-      );
-      if (catId == null) {
-        skippedNoCategory++;
-        continue;
-      }
-      try {
-        await db.approvePending(
-          p.id,
-          categoryId: catId,
-          accountId: accountId,
-          autoFilled: true,
-          payee: MerchantAlias.clean(p.parsedMerchant, customAliases: aliases),
-          modeId: modeId,
+    await db.transaction(() async {
+      for (final p in pending) {
+        if (p.status != PendingStatus.pending) continue;
+        if (p.parsedAmount == null ||
+            p.parsedDirection == null ||
+            p.createdTransactionId != null) {
+          skippedOther++;
+          continue;
+        }
+        final rawAccountId = p.matchedAccountId;
+        final accountId =
+            (rawAccountId != null &&
+                (validAccountIds == null ||
+                    validAccountIds.contains(rawAccountId)))
+            ? rawAccountId
+            : fallbackAccountId;
+        if (accountId == null) {
+          skippedNoAccount++;
+          continue;
+        }
+        final catId = resolveMatchedCategoryId(
+          pending: p,
+          allCats: allCats,
+          rules: loadedRules,
+          customAliases: aliases,
         );
-        approved++;
-      } on ArgumentError {
-        skippedOther++;
+        if (catId == null) {
+          skippedNoCategory++;
+          continue;
+        }
+        final cleaned = MerchantAlias.clean(
+          p.parsedMerchant,
+          customAliases: aliases,
+        );
+        try {
+          await db.approvePending(
+            p.id,
+            categoryId: catId,
+            accountId: accountId,
+            autoFilled: true,
+            payee: cleaned.isEmpty ? null : cleaned,
+            modeId: modeId,
+          );
+          approved++;
+        } on Object catch (e) {
+          skippedOther++;
+          firstError ??= e.toString();
+        }
       }
-    }
+    });
 
     return BulkApproveResult(
       approved: approved,
       skippedNoAccount: skippedNoAccount,
       skippedNoCategory: skippedNoCategory,
       skippedOther: skippedOther,
+      firstError: firstError,
     );
   }
 
   /// Moves all remaining `PendingStatus.pending` cards with an account into
   /// `Uncategorized` / `Uncategorized Income` so the inbox clears immediately.
+  ///
+  /// Runs inside a single SQLite transaction so moving hundreds of SMS cards
+  /// completes quickly with a single UI update.
   static Future<BulkApproveResult> bulkMoveToUncategorized(
     AppDatabase db,
     List<PendingTxnRow> pending, {
     int? fallbackAccountId,
+    List<CategoryRow>? categories,
+    List<MerchantRuleRow>? rules,
+    Map<String, String>? customAliases,
+    Set<int>? validAccountIds,
   }) async {
-    final aliases = await MerchantAliasStore.load();
+    final aliases = customAliases ?? await MerchantAliasStore.load();
     final expenseUncatId = await ensureUncategorizedCategory(
       db,
       CategoryKind.expense,
@@ -610,51 +650,75 @@ class UncategorizedService {
       db,
       CategoryKind.income,
     );
-    final expenseCats = await db.watchCategories(CategoryKind.expense).first;
-    final incomeCats = await db.watchCategories(CategoryKind.income).first;
-    final allCats = [...expenseCats, ...incomeCats];
-    final rules = await db.watchMerchantRules().first;
+    final allCats =
+        categories ??
+        [
+          ...await db.watchCategories(CategoryKind.expense).first,
+          ...await db.watchCategories(CategoryKind.income).first,
+        ];
+    final loadedRules = rules ?? await db.watchMerchantRules().first;
     final modeId = await db.activeModeId();
 
     var approved = 0;
     var skippedNoAccount = 0;
     var skippedOther = 0;
+    String? firstError;
 
-    for (final p in pending) {
-      if (p.status != PendingStatus.pending) continue;
-      final accountId = p.matchedAccountId ?? fallbackAccountId;
-      if (accountId == null) {
-        skippedNoAccount++;
-        continue;
-      }
-      final matched = resolveMatchedCategoryId(
-        pending: p,
-        allCats: allCats,
-        rules: rules,
-        customAliases: aliases,
-      );
-      final fallbackCat = p.parsedDirection == TxDirection.credit
-          ? incomeUncatId
-          : expenseUncatId;
-      try {
-        await db.approvePending(
-          p.id,
-          categoryId: matched ?? fallbackCat,
-          accountId: accountId,
-          autoFilled: true,
-          payee: MerchantAlias.clean(p.parsedMerchant, customAliases: aliases),
-          modeId: modeId,
+    await db.transaction(() async {
+      for (final p in pending) {
+        if (p.status != PendingStatus.pending) continue;
+        if (p.parsedAmount == null ||
+            p.parsedDirection == null ||
+            p.createdTransactionId != null) {
+          skippedOther++;
+          continue;
+        }
+        final rawAccountId = p.matchedAccountId;
+        final accountId =
+            (rawAccountId != null &&
+                (validAccountIds == null ||
+                    validAccountIds.contains(rawAccountId)))
+            ? rawAccountId
+            : fallbackAccountId;
+        if (accountId == null) {
+          skippedNoAccount++;
+          continue;
+        }
+        final matched = resolveMatchedCategoryId(
+          pending: p,
+          allCats: allCats,
+          rules: loadedRules,
+          customAliases: aliases,
         );
-        approved++;
-      } on ArgumentError {
-        skippedOther++;
+        final fallbackCat = p.parsedDirection == TxDirection.credit
+            ? incomeUncatId
+            : expenseUncatId;
+        final cleaned = MerchantAlias.clean(
+          p.parsedMerchant,
+          customAliases: aliases,
+        );
+        try {
+          await db.approvePending(
+            p.id,
+            categoryId: matched ?? fallbackCat,
+            accountId: accountId,
+            autoFilled: true,
+            payee: cleaned.isEmpty ? null : cleaned,
+            modeId: modeId,
+          );
+          approved++;
+        } on Object catch (e) {
+          skippedOther++;
+          firstError ??= e.toString();
+        }
       }
-    }
+    });
 
     return BulkApproveResult(
       approved: approved,
       skippedNoAccount: skippedNoAccount,
       skippedOther: skippedOther,
+      firstError: firstError,
     );
   }
 
@@ -664,11 +728,13 @@ class UncategorizedService {
     List<PendingTxnRow> pending,
   ) async {
     final dismissedIds = <int>[];
-    for (final p in pending) {
-      if (p.status != PendingStatus.duplicate) continue;
-      await db.setPendingStatus(p.id, PendingStatus.dismissed);
-      dismissedIds.add(p.id);
-    }
+    await db.transaction(() async {
+      for (final p in pending) {
+        if (p.status != PendingStatus.duplicate) continue;
+        await db.setPendingStatus(p.id, PendingStatus.dismissed);
+        dismissedIds.add(p.id);
+      }
+    });
     return dismissedIds;
   }
 }

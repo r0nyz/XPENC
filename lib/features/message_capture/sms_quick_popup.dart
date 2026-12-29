@@ -464,23 +464,26 @@ class _SmsQuickPopupSheetState extends ConsumerState<SmsQuickPopupSheet> {
       final baseText = holdingSynced
           ? tr('Saved to {0} & Investments', [_profile])
           : tr('Saved to {0}', [_profile]);
-      messenger.showSnackBar(
-        SnackBar(
-          persist: snackBarWithActionPersists,
-          content: Text(
-            retro.isEmpty
-                ? baseText
-                : '$baseText · ${tr('+{0} matching updated', [retro.totalAffected])}',
+      messenger
+        ..hideCurrentSnackBar()
+        ..showSnackBar(
+          SnackBar(
+            persist: false,
+            duration: const Duration(seconds: 4),
+            content: Text(
+              retro.isEmpty
+                  ? baseText
+                  : '$baseText · ${tr('+{0} matching updated', [retro.totalAffected])}',
+            ),
+            action: retro.isEmpty
+                ? null
+                : SnackBarAction(
+                    label: tr('Undo'),
+                    onPressed: () =>
+                        UncategorizedService.undoRetroCategorize(db, retro),
+                  ),
           ),
-          action: retro.isEmpty
-              ? null
-              : SnackBarAction(
-                  label: tr('Undo'),
-                  onPressed: () =>
-                      UncategorizedService.undoRetroCategorize(db, retro),
-                ),
-        ),
-      );
+        );
     } catch (e) {
       if (mounted) {
         setState(() => _saving = false);
