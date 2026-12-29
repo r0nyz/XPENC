@@ -118,15 +118,6 @@ class MoreScreen extends ConsumerWidget {
           navId: 'transactions',
         ),
         _Item(
-          Icons.folder_open_outlined,
-          tr('Uncategorized'),
-          route: '/uncategorized',
-          subtitle: uncatSubtitle,
-          subtitleColor: uncatCount > 0
-              ? cs.primary
-              : cs.onSurfaceVariant,
-        ),
-        _Item(
           Icons.people_alt_outlined,
           tr('Persons'),
           route: '/more/persons',
@@ -271,6 +262,13 @@ class MoreScreen extends ConsumerWidget {
           route: '/more/categories',
           subtitle: tr('Money in & out categories, and tags'),
           module: 'setup',
+        ),
+        _Item(
+          Icons.folder_open_outlined,
+          tr('Uncategorized'),
+          route: '/uncategorized',
+          subtitle: uncatSubtitle,
+          subtitleColor: uncatCount > 0 ? cs.primary : cs.onSurfaceVariant,
         ),
         _Item(
           Icons.settings_outlined,
